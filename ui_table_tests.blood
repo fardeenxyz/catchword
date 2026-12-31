@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 priv fn table_text(src: str) -> str {
     let .Some(t) = next_table(src, 0u64) else { return "none" }

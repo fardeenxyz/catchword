@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Session titles. A tool's own name for a session wins; otherwise the title is the first
 // thing the person typed, without the context that tools and harnesses wrap around it.

@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Zero-poll, event-driven Blood desktop entry point:
 //   - Instant window open with a plain title bar over full-size content
@@ -8,7 +8,7 @@ namespace sessionfinder
 //   - Measured height feedback into `sidebar_vlist` and `chat_vlist` via `VList.measured`
 
 fn shell(s: AppState, mut sh: ui.app.Shell<u64, Msg>) {
-    sh.window_with(0u64, "SessionFinder", ui.app.WindowSpec {
+    sh.window_with(0u64, APP_NAME, ui.app.WindowSpec {
         kind: ui.app.WindowKind.Standard {
             initial_size: ui.Size { w: 1440.0, h: 900.0 }
             min: .Some(ui.Size { w: 1020.0, h: 680.0 })

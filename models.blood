@@ -1,4 +1,7 @@
-namespace sessionfinder
+namespace catchword
+
+// Shown in the window list, and the name of the folder in Application Support.
+pub const APP_NAME: str = "Catchword"
 
 @derive(Copy, Eq, Hash, Show)
 pub enum AgentProvider {

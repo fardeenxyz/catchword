@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 const scan_maximum_sessions_per_provider: u64 = 10_000u64
 const scan_maximum_visited_entries: u64 = 150_000u64

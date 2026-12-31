@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 test "provider metadata round trips" {
     let all = provider_all()

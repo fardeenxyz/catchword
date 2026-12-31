@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Pure state helpers shared by the UI and worker layers.
 

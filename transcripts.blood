@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Transcript loading & document-style chat structuring.
 // Bounded tail reads, zero-clone JSON view inspection, budgeted pretty printing,

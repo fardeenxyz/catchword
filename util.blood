@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // ---------------------------------------------------------------------------
 // Unicode / text helpers (optimized single-pass & byte-slice hot paths)

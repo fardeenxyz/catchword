@@ -1,32 +1,33 @@
-# SessionFinder Blood
+# Catchword
 
-A native macOS session finder built from the ground up in [Blood](https://blood.dev) with its built-in `ui` / `ui.app` / `ui.kit` / `svg` / `bsqlite` stack. It lives alongside the original Swift/Xcode project without modifying it.
+Find, read and resume your coding agent sessions from one Mac window: Claude Code, Codex, OpenCode, Factory Droid, Pi, Command Code and Grok. Everything stays on your Mac.
 
-![SessionFinder Blood main window](docs/main-window.png)
+In old books, the catchword is the word printed at the foot of a page so the reader can pick up where the next one begins.
 
-## Build and run
+![Catchword](docs/main-window.png)
+
+## Build
 
 ```sh
-cd SessionFinderBlood
+packaging/build-app.sh          # builds dist/Catchword.app
+open dist/Catchword.app
+```
+
+While working on it:
+
+```sh
 blood check
 blood test
-BLOOD_CPU=native blood build --release --opt 3 --lto thin -o sessionfinder
-./sessionfinder
+blood build -o catchword && ./catchword
 ```
 
-Or launch the packaged macOS app bundle:
-
-```sh
-open dist/SessionFinderBlood.app
-```
-
-Requirements: macOS (Apple Silicon), Blood toolchain (`0.0.28+`), `ghostty` for Resume actions, and `osascript`/`pbcopy` (bundled with macOS).
+Needs an Apple Silicon Mac and Blood 0.0.28 or later. Resuming needs Ghostty in `/Applications`.
 
 ## Architecture & Performance
 
 - **Zero-poll event-driven UI (`0.0%` idle CPU):** No polling timers. Four independent worker lanes (`scanner_worker`, `transcript_worker`, `search_worker`, `action_worker`) communicate over `std.sync.Channel` and wake the UI instantaneously via a non-blocking Unix socket pair registered with `Shell.fd`.
 - **Fenwick-tree virtualized lists (`ui.VList` + `v.list`):** Both the session sidebar (1,250+ sessions) and the document-style chat transcript are virtualized with measured height feedback (`VList.measured`), hoisted per-frame styles, indexed keys (`v.col_ix`), and Paint-only hover states.
-- **SQLite WAL catalog + incremental scanning:** Catalog metadata, provider watermarks, index stamps, and FTS5 transcript documents live in `~/Library/Application Support/SessionFinderBlood/search.sqlite` (`WAL`, `synchronous = NORMAL`, 16 MiB cache, `open_rw_trusted`, prepared statements).
+- **SQLite WAL catalog + incremental scanning:** Catalog metadata, provider watermarks, index stamps, and FTS5 transcript documents live in `~/Library/Application Support/Catchword/search.sqlite` (`WAL`, `synchronous = NORMAL`, 16 MiB cache, `open_rw_trusted`, prepared statements).
   - Startup opens the window immediately and loads the SQLite catalog asynchronously (~18 ms).
   - Parallel 7-provider incremental scanning (`scope { fork { ... } }`) uses depth-pruned directory walks, bounded head reads (`Fs.read_at`), and `(mtime_ns, size)` / DB+WAL watermark checks — warm refreshes finish in ~17 ms with zero reads on unchanged files.
 - **Instant transcripts & 32-entry LRU cache:** Large JSONL files (including 600 MB+ Claude sessions) use bounded tail reads (`read_file_tail_lines`, ~7 ms), strip injected XML wrapper boilerplate (`<t3_code_instructions>`, `<system-reminder>`, `<environment_context>`, `<user_request>`), group consecutive tool calls into collapsed disclosure bars, and pre-parse markdown headings, bullets, and fenced code blocks off the UI thread.
@@ -60,5 +61,8 @@ Requirements: macOS (Apple Silicon), Blood toolchain (`0.0.28+`), `ghostty` for 
 | `ui_chat.blood` | Transcript: messages, code, tool calls, notes |
 | `ui_rich.blood`, `ui_table.blood` | Inline markdown and tables |
 | `ghostty.blood` | Ghostty detection, AppleScript launch, Finder reveal, clipboard copy |
+| `titles.blood` | Session titles: stored names first, then the first thing the person typed |
+| `links.blood` | Which links can be followed, and how |
+| `packaging/` | App icon, `Info.plist` and the bundle script |
 | `util.blood` | Bounded file I/O, fast UTF-8/text cleaners, XML stripping, non-cloning JSON helpers, timestamps |
 | `logic_tests.blood` | Unit tests across logic, search, SQLite v2, and Ghostty helpers |

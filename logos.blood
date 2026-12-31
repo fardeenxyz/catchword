@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Vendor marks for the seven providers. Each literal is the vendor's own SVG with its path data
 // untouched. Only the viewBox (optical size) and, for dark-on-light files, the fill colour differ

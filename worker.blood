@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Zero-poll, event-driven 4-lane concurrent worker architecture:
 //   1. scanner_worker: persistent SQLite WAL writer, instant cached catalog

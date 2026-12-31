@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // ---------------------------------------------------------------------------
 // Sidebar: search, provider filter, session list, footer line

@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 pub fn sidebar_list_id() -> ui.Id {
     ui.key("root").child("shell").child("sidebar").child("session-list")

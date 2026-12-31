@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Detail pane chrome: the header, session info, the actions menu,
 // the empty pane and toasts.

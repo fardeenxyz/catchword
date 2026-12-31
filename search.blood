@@ -1,9 +1,9 @@
-namespace sessionfinder
+namespace catchword
 
 // SQLite-backed catalog cache, provider watermarks, index stamps, and FTS5
-// transcript search for SessionFinderBlood.
+// transcript search.
 //
-// Storage lives under ~/Library/Application Support/SessionFinderBlood so the
+// Storage lives under ~/Library/Application Support/Catchword so the
 // Blood app never depends on or modifies the Swift app's cache or database.
 
 priv const SEARCH_CATALOG_VERSION: i64 = 1i64
@@ -21,7 +21,7 @@ priv const SEARCH_BUSY_TIMEOUT_MS: i64 = 5000i64
 // ---------------------------------------------------------------------------
 
 pub fn app_support_dir() -> str needs { std.sys.Env } {
-    path_join(path_join(home_directory(), "Library/Application Support"), "SessionFinderBlood")
+    path_join(path_join(home_directory(), "Library/Application Support"), APP_NAME)
 }
 
 pub fn catalog_cache_path() -> str needs { std.sys.Env } {

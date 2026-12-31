@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 priv fn title(text: str) -> str { message_title(text) ?? "none" }
 

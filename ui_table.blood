@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Markdown tables. The loader hands one over as the raw lines of a paragraph, so it is
 // found, split into cells and set in columns here. Hairlines between rows, no frame.

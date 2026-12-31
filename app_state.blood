@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // UI-thread state and pure event-driven update loop.
 // Zero blocking disk/SQLite/process I/O happens here: all work runs on the

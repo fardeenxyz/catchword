@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 priv const NS: i64 = 1_000_000_000i64
 priv const DAY_S: i64 = 86_400i64

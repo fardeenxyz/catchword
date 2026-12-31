@@ -5,7 +5,7 @@
 
 # Build output
 /dist/
-/sessionfinder
+/catchword
 
 # macOS
 .DS_Store

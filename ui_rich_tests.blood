@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Spans as text: code in <>, emphasis in {}, strong in {{}}, links in [].
 priv fn marked(src: str) -> str {
@@ -278,6 +278,8 @@ priv fn pane_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.C
         Msg.ToggleToolGroup { id, .. } => {
             if !s.expanded_tools.remove(id) { let _ = s.expanded_tools.insert(id) }
         }
+        // Kept where a test can see it.
+        Msg.OpenLink { target } => { s.query = move target }
         _ => {}
     }
     cmds
@@ -379,4 +381,24 @@ test "bare web addresses are links" {
 
 test "names with double underscores stay whole" {
     assert marked("Edit `__init__.py` and __init__ in **/*.ts") == "Edit <__init__.py> and __init__ in **/*.ts"
+}
+
+test "clicking a link's words sends where it goes, and the words around it do nothing" {
+    let app = pane_state()
+    let w = ui.Scene.open<Msg>(256, 1020.0, 680.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, pane_draw)
+    let prose = chat_list_id().index(2u64).child("row").child("reply").child("body").index(0u64).child("p")
+    let .Some(all) = w.slab.v.decl.find(prose) else { assert false; return }
+    let .Some(hit) = w.slab.v.decl.find(prose.index(1u64).child("open")) else { assert false; return }
+    let line = w.slab.shown.presented[all.to_u64()]
+    let at = w.slab.shown.presented[hit.to_u64()]
+    assert at.x > line.x + 10.0 && at.right() < line.right()
+    w.input_with(mut app, .Down { x: line.x + 2.0, y: at.y + 8.0 }, pane_draw, pane_on)
+    w.input_with(mut app, .Up { x: line.x + 2.0, y: at.y + 8.0 }, pane_draw, pane_on)
+    assert app.query == ""
+    w.input_with(mut app, .Down { x: at.x + at.w * 0.5, y: at.y + 8.0 }, pane_draw, pane_on)
+    w.input_with(mut app, .Up { x: at.x + at.w * 0.5, y: at.y + 8.0 }, pane_draw, pane_on)
+    assert app.query == "https://a.dev"
 }

@@ -1,4 +1,4 @@
-namespace sessionfinder
+namespace catchword
 
 // Links in transcripts. Agents wrote them, so following one never runs anything: a web
 // address opens in the browser, and a file is only shown in Finder.
@@ -88,4 +88,11 @@ test "file links resolve from the session's folder" {
     assert link_path("file:///tmp/a%20b.md", "/w", "/h") == "/tmp/a b.md"
     assert link_path("/a/v1.2", "/w", "/h") == "/a/v1.2"
     assert link_path("src/b.ts", "", "/h") == ""
+}
+
+test "a link that leads nowhere says so" {
+    provide { std.sys.Host } {
+        assert open_link("/no/such/file.ts:3", "") is .Err(e) && e == "That file is not there any more."
+        assert open_link("javascript:x", "") is .Err(_)
+    }
 }
