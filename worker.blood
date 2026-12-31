@@ -35,6 +35,7 @@ pub enum ActionCmd {
     ResumeWindow { command: str }
     RevealSource { path: str }
     CopyText { text: str, label: str }
+    OpenLink { target: str, folder: str }
 }
 
 pub enum WorkerEvent {
@@ -708,6 +709,9 @@ pub fn action_worker(
                     .Ok(()) => (),
                     .Err(e) => { err = .Some(e) }
                 }
+            }
+            ActionCmd.OpenLink { target, folder } => {
+                if open_link(target, folder) is .Err(e) { err = .Some(e) }
             }
             ActionCmd.CopyText { text, label } => {
                 match copy_to_clipboard(text) {

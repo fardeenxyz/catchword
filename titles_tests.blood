@@ -1,0 +1,79 @@
+namespace sessionfinder
+
+priv fn title(text: str) -> str { message_title(text) ?? "none" }
+
+priv fn record(json: str) -> str {
+    let .Some(v) = json_parse_text(json) else { return "bad json" }
+    record_title(v) ?? "none"
+}
+
+priv fn records(lines: [str]) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    for l in lines { if json_parse_text(l) is .Some(v) { out.push(move v) } }
+    out
+}
+
+test "a tag named in prose is not a wrapper" {
+    let text = "Strip `<system-reminder>` and `<user_request>`), then group the tool calls"
+    assert title(text) == text
+    assert title("<system-reminder>hidden</system-reminder> Fix it") == "Fix it"
+    assert title("<user_request>Fix the `<user_request>` tag</user_request>") == "Fix the `<user_request>` tag"
+}
+
+test "a handed-over thread is titled by the message that was sent" {
+    let text = "<system-reminder>x</system-reminder>\nContext handoff (full_thread_summary):\nOld: `<user_request>`), consecutive\nUser message:\nold one\n\nUser message:\nRethink the UI"
+    assert title(text) == "Rethink the UI"
+}
+
+test "wrappers around a request are removed" {
+    assert title("[T3 Code: the agent in T3 thread \"ef4b\" sent this message, not the user.]\n\nReview the diff") == "Review the diff"
+    assert title("<pasted_content id=\"6f1d\">\nBuild a Mac app\n</pasted_content>") == "Build a Mac app"
+    assert title("<pasted_content id=\"6f1d\">\nlog line\n</pasted_content>\nWhy does this fail?") == "Why does this fail?"
+    assert title("<hc from=\"t2\">You are reviewer 2 of 4</hc>") == "You are reviewer 2 of 4"
+    assert title("<user_info>macOS</user_info>\n<user_query>\nAdd a test\n</user_query>") == "Add a test"
+    assert title("[Image: original 10x10] What is this?") == "What is this?"
+    assert title("Optional native visuals are available; see docs.\n\nWhat's staged?") == "What's staged?"
+    assert title("<skill name=\"stack-diagram\" location=\"/a/SKILL.md\">\nReferences\n</skill>") == "stack-diagram"
+}
+
+test "slash commands and context blocks" {
+    assert title("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>") == "none"
+    assert title("<command-message>goal</command-message>\n<command-name>/goal</command-name>\n<command-args>Ship the spec</command-args>") == "/goal Ship the spec"
+    assert title("<local-command-caveat>The command below was run</local-command-caveat>") == "none"
+    assert title("High-cost model: GPT uses a 6.4x multiplier.") == "none"
+    assert title("# AGENTS.md instructions for /a\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>") == "none"
+}
+
+test "only the person's messages name a session" {
+    assert record("{\"type\":\"system\",\"content\":\"You are Grok 4.7\"}") == "none"
+    assert record("{\"type\":\"message\",\"message\":{\"role\":\"system\",\"content\":\"You are\"}}") == "none"
+    assert record("{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"Sure\"}}") == "none"
+    assert record("{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"note\"}}") == "none"
+    assert record("{\"type\":\"queue-operation\",\"content\":\"queued\"}") == "none"
+    assert record("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>a</system-reminder>\"},{\"type\":\"text\",\"text\":\"Fix it\"}]}}") == "Fix it"
+    assert record("{\"type\":\"session_start\",\"title\":\"New Session\"}") == "none"
+    assert record("{\"type\":\"session_start\",\"title\":\"Tidy the config\"}") == "Tidy the config"
+}
+
+test "Claude's own names win, the chosen one first" {
+    let ai = "{\"type\":\"ai-title\",\"aiTitle\":\"Generated\"}"
+    let old = "{\"type\":\"custom-title\",\"customTitle\":\"First name\"}"
+    let new = "{\"type\":\"custom-title\",\"customTitle\":\"Second name\"}"
+    assert (claude_named_title(records([ai.clone()])) ?? "") == "Generated"
+    assert (claude_named_title(records([old, ai.clone(), new, ai])) ?? "") == "Second name"
+    assert claude_named_title(records(["{\"type\":\"user\"}"])) is .None
+}
+
+test "an unnamed Codex thread is titled by its first request" {
+    let agents = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions for /a\"}]}}"
+    let ask = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Review pull request 24\"}]}}"
+    assert (codex_rollout_title(records([agents, ask])) ?? "") == "Review pull request 24"
+}
+
+test "a Droid session keeps its own id" {
+    let start = "{\"type\":\"session_start\",\"id\":\"sess-1\",\"title\":\"New Session\"}"
+    let msg = "{\"type\":\"message\",\"id\":\"msg-9\",\"message\":{\"role\":\"user\",\"content\":\"Move the webhooks\"}}"
+    let got = extract_factory_fields(records([start, msg]), "sess-1", 0i64)
+    assert got.session_id == "sess-1"
+    assert (got.title_opt ?? "") == "Move the webhooks"
+}

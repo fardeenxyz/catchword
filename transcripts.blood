@@ -313,44 +313,12 @@ priv fn tr_tool_summary(text: str) -> str {
     tr_truncate_chars(candidate, TR_TOOL_SUMMARY_MAX_CHARS)
 }
 
-priv fn tr_clean_inline_md(s: str) -> str {
-    let bytes: [u8] = s
-    let len = bytes.len()
-    // Fast bailout if neither '*' nor '_' appears.
-    let has_md = false
-    for i in 0..len {
-        let b = bytes[i]
-        if (b == 42u8 || b == 95u8) && i + 1u64 < len && bytes[i + 1u64] == b {
-            has_md = true
-            break
-        }
-    }
-    if !has_md { return s.clone() }
-    let out = std.bytes.Bytes.with_capacity(len)
-    let i: u64 = 0u64
-    let in_tick = false
-    while i < len {
-        let b = bytes[i]
-        if b == 96u8 {
-            in_tick = !in_tick
-            out.push_byte(b)
-            i += 1u64
-        } else if !in_tick && (b == 42u8 || b == 95u8) && i + 1u64 < len && bytes[i + 1u64] == b {
-            i += 2u64
-        } else {
-            out.push_byte(b)
-            i += 1u64
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 priv fn tr_flush_paragraph(mut blocks: Vec<ChatBlock>, mut para_buf: std.bytes.Bytes) {
     if para_buf.is_empty() { return }
     let raw = std.text.from_utf8_lossy(para_buf.view_of())
     let trimmed = std.text.trim(raw)
     if !trimmed.is_empty() {
-        blocks.push(ChatBlock.Paragraph { text: tr_clean_inline_md(trimmed) })
+        blocks.push(ChatBlock.Paragraph { text: trimmed.clone() })
     }
     para_buf.clear()
 }
@@ -482,37 +450,37 @@ priv fn tr_parse_chat_blocks(text: str) -> Vec<ChatBlock> {
                 tr_flush_paragraph(mut blocks, mut para_buf)
                 let htext = std.text.trim(trimmed[5u64..])
                 if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 3u8, text: tr_clean_inline_md(htext) })
+                    blocks.push(ChatBlock.Heading { level: 3u8, text: htext.clone() })
                 }
             } else if trimmed.starts_with("### ") {
                 tr_flush_paragraph(mut blocks, mut para_buf)
                 let htext = std.text.trim(trimmed[4u64..])
                 if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 3u8, text: tr_clean_inline_md(htext) })
+                    blocks.push(ChatBlock.Heading { level: 3u8, text: htext.clone() })
                 }
             } else if trimmed.starts_with("## ") {
                 tr_flush_paragraph(mut blocks, mut para_buf)
                 let htext = std.text.trim(trimmed[3u64..])
                 if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 2u8, text: tr_clean_inline_md(htext) })
+                    blocks.push(ChatBlock.Heading { level: 2u8, text: htext.clone() })
                 }
             } else if trimmed.starts_with("# ") {
                 tr_flush_paragraph(mut blocks, mut para_buf)
                 let htext = std.text.trim(trimmed[2u64..])
                 if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 1u8, text: tr_clean_inline_md(htext) })
+                    blocks.push(ChatBlock.Heading { level: 1u8, text: htext.clone() })
                 }
             } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
                 tr_flush_paragraph(mut blocks, mut para_buf)
                 let btext = std.text.trim(trimmed[2u64..])
                 if !btext.is_empty() {
-                    blocks.push(ChatBlock.Bullet { text: tr_clean_inline_md(btext) })
+                    blocks.push(ChatBlock.Bullet { text: btext.clone() })
                 }
             } else if trimmed.starts_with("• ") {
                 tr_flush_paragraph(mut blocks, mut para_buf)
                 let btext = std.text.trim(trimmed[4u64..])
                 if !btext.is_empty() {
-                    blocks.push(ChatBlock.Bullet { text: tr_clean_inline_md(btext) })
+                    blocks.push(ChatBlock.Bullet { text: btext.clone() })
                 }
             } else {
                 if !para_buf.is_empty() { para_buf.push_byte(10u8) }

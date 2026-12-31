@@ -41,6 +41,7 @@ pub enum Msg {
     CopySessionId
     CopyText { text: str, label: str }
     RevealSource
+    OpenLink { target: str }
     DismissToast { id: u64 }
     Escape
 }
@@ -564,6 +565,13 @@ pub fn on(
             if selected_source_path(s) is .Some(path) {
                 dispatch_action(ActionCmd.RevealSource { path: move path }, action_sink)
             }
+        }
+        Msg.OpenLink { target } => {
+            let folder = ""
+            if s.selected_index is .Some(ix) && ix < s.sessions.len() {
+                if s.sessions[ix].working_directory is .Some(dir) { folder = dir.clone() }
+            }
+            dispatch_action(ActionCmd.OpenLink { target: move target, folder: move folder }, action_sink)
         }
         Msg.DismissToast { id } => {
             let _ = s.toasts.dismiss(id)

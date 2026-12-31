@@ -11,11 +11,11 @@ priv fn marked(src: str) -> str {
             .Strong => ("{{", "}}")
             _ => ("", "")
         }
-        if sp.link { out.push("[") }
+        if sp.link != RICH_NONE { out.push("[") }
         out.push(open)
         out.push(rt.text[sp.start..sp.end])
         out.push(close)
-        if sp.link { out.push("]") }
+        if sp.link != RICH_NONE { out.push("]") }
     }
     out
 }
@@ -81,9 +81,6 @@ test "markers that are ordinary text stay literal" {
         "int *p, *q;"
         "handlers[name](event)"
         "[1] and [x] and [name](event)"
-        "[](https://a.dev)"
-        "[open](https://a.dev"
-        "https://a.dev/a_b_c?d=*"
         "\\*escaped\\*"
         "a *b\nc* d"
         "`open\nclose`"
@@ -355,4 +352,31 @@ test "the spinner waits out short loads" {
         if seen_ms == 0u64 && w.slab.shown.alpha[node.to_u64()] > 0.0 { seen_ms = i * 25u64 / 3u64 }
     }
     assert seen_ms >= 100u64 && seen_ms <= 400u64
+}
+
+priv fn targets(src: str) -> str { std.text.join(rich_parse(src).targets, " ") }
+
+test "links keep where they go" {
+    assert targets("see [Web Locks](https://a.dev/b_(c)).") == "https://a.dev/b_(c)"
+    assert targets("[one](https://a.dev \"t\") and [two](/w/b.ts:42)") == "https://a.dev /w/b.ts:42"
+    // Followed nowhere, so it reads as plain text.
+    assert marked("[run](javascript:alert.x)") == "run"
+    assert marked("[top](#install)") == "top"
+}
+
+test "bare web addresses are links" {
+    assert marked("Go to https://a.dev/x_y?q=1.") == "Go to [https://a.dev/x_y?q=1]."
+    assert marked("(https://a.dev/b_(c))") == "([https://a.dev/b_(c)])"
+    assert marked("<https://a.dev>, ok") == "[https://a.dev], ok"
+    assert marked("*https://a.dev*") == "[{https://a.dev}]"
+    assert marked("[](https://a.dev)") == "[]([https://a.dev])"
+    assert marked("[open](https://a.dev") == "[open]([https://a.dev]"
+    assert marked("https://a.dev/a_b_c?d=*") == "[https://a.dev/a_b_c?d=]*"
+    assert marked("https:// and xhttps://a.dev") == "https:// and xhttps://a.dev"
+    assert marked("`https://a.dev`") == "<https://a.dev>"
+    assert targets("[https://a.dev](https://b.dev)") == "https://b.dev"
+}
+
+test "names with double underscores stay whole" {
+    assert marked("Edit `__init__.py` and __init__ in **/*.ts") == "Edit <__init__.py> and __init__ in **/*.ts"
 }

@@ -1,0 +1,91 @@
+namespace sessionfinder
+
+// Links in transcripts. Agents wrote them, so following one never runs anything: a web
+// address opens in the browser, and a file is only shown in Finder.
+
+@derive(Copy, Eq, Show)
+pub enum LinkKind { Web, File, None }
+
+pub fn link_kind(target: str) -> LinkKind {
+    let b: [u8] = target
+    for i in 0u64..b.len() { if b[i] < 0x21u8 || b[i] == 0x7Fu8 { return .None } }
+    let t = ascii_lower(target)
+    if t.starts_with("https://") || t.starts_with("http://") { return if t.ends_with("://") { .None } else { .Web } }
+    if t.starts_with("file://") { return .File }
+    // A colon before any slash makes it "mailto:", "vscode://" and the like, unless a line
+    // number follows, as in "README.md:42".
+    let named = false
+    for i in 0u64..b.len() {
+        if b[i] == '/' { return .File }
+        if b[i] == ':' { return if named && i + 1u64 < b.len() && std.text.is_ascii_digit(b[i + 1u64]) { .File } else { .None } }
+        if b[i] == '.' { named = true }
+    }
+    if named { .File } else { .None }
+}
+
+// Past a trailing ":42", ":42:7" or "#L42".
+priv fn drop_line_number(path: str) -> str {
+    let b: [u8] = path
+    let end = b.len()
+    for _part in 0u64..2u64 {
+        let i = end
+        while i > 0u64 && (std.text.is_ascii_digit(b[i - 1u64]) || b[i - 1u64] == '-') { i -= 1u64 }
+        if i == end || i < 2u64 { break }
+        if b[i - 1u64] == ':' { end = i - 1u64 }
+        else if b[i - 1u64] == 'L' && b[i - 2u64] == '#' { end = i - 2u64 }
+        else { break }
+    }
+    path[0u64..end]
+}
+
+// The file a link points at, from the folder the session ran in. Empty when it can't be told.
+pub fn link_path(target: str, folder: str, home: str) -> str {
+    let raw: str = if ascii_lower(target).starts_with("file://") { target[7u64..].clone() } else { target.clone() }
+    let path = percent_decode(drop_line_number(raw))
+    if path.starts_with("/") { return std.path.normalize(path) }
+    if path.starts_with("~/") { return std.path.normalize(path_join(home, path[2u64..].clone())) }
+    if folder.is_empty() || path.is_empty() { return "" }
+    std.path.normalize(path_join(folder, path))
+}
+
+pub fn open_link(target: str, folder: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match link_kind(target) {
+        .Web => {
+            let cmd = std.sys.command("/usr/bin/open")
+            std.sys.arg(mut cmd, target)
+            run_checked(cmd, "The link did not open.")
+        }
+        .File => {
+            let path = link_path(target, folder, home_directory())
+            let found = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+            if path.is_empty() || !found { return .Err("That file is not there any more.") }
+            reveal_in_finder(path)
+        }
+        .None => .Err("This link can't be opened.")
+    }
+}
+
+test "only web and file links can be followed" {
+    assert link_kind("https://a.dev/x?q=1#y") == LinkKind.Web
+    assert link_kind("HTTP://a.dev") == LinkKind.Web
+    assert link_kind("/Users/a/x.ts:42") == LinkKind.File
+    assert link_kind("src/x.ts:42") == LinkKind.File
+    assert link_kind("README.md:42") == LinkKind.File
+    assert link_kind("../README.md") == LinkKind.File
+    assert link_kind("file:///tmp/a.md") == LinkKind.File
+    for bad in ["javascript:alert(1)", "mailto:a@b.dev", "vscode://file/x", "x-apple.systempreferences:a", "https://", "https://a.dev/\nx", "#heading", ""] {
+        assert link_kind(bad) == LinkKind.None
+    }
+}
+
+test "file links resolve from the session's folder" {
+    assert link_path("/a/b.ts:42", "/w", "/h") == "/a/b.ts"
+    assert link_path("/a/b.ts:42:7", "/w", "/h") == "/a/b.ts"
+    assert link_path("src/b.ts#L10", "/w", "/h") == "/w/src/b.ts"
+    assert link_path("src/b.ts#L10-20", "/w", "/h") == "/w/src/b.ts"
+    assert link_path("../c.md", "/w/x", "/h") == "/w/c.md"
+    assert link_path("~/d.md", "/w", "/h") == "/h/d.md"
+    assert link_path("file:///tmp/a%20b.md", "/w", "/h") == "/tmp/a b.md"
+    assert link_path("/a/v1.2", "/w", "/h") == "/a/v1.2"
+    assert link_path("src/b.ts", "", "/h") == ""
+}

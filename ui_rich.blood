@@ -15,7 +15,7 @@ struct RichSpan {
     start: u64
     end: u64
     face: RichFace = .Body
-    link: bool = false
+    link: u64 = RICH_NONE       // index into `RichText.targets`
 }
 
 // One source line. `body > start` when it opens with a list number.
@@ -33,6 +33,7 @@ struct RichText {
     text: str = ""
     spans: Vec<RichSpan> = []
     lines: Vec<RichLine> = []
+    targets: Vec<str> = []
     styled: bool = false
 }
 
@@ -45,7 +46,7 @@ struct RichRun {
     y: f32
     w: f32
     face: RichFace
-    link: bool
+    link: u64
 }
 
 struct RichLaid {
@@ -95,6 +96,7 @@ priv struct RichMarks {
     em_face: RichFace = .Em
     link_end: u64 = RICH_NONE
     link_next: u64 = 0u64
+    link: u64 = RICH_NONE
 }
 
 @inline
@@ -110,6 +112,7 @@ fn rich_candidate(s: str) -> bool {
     for i in 0..b.len() {
         let c = b[i]
         if c == '`' || c == '*' || c == '_' || c == '[' { return true }
+        if c == ':' && i >= 4u64 && i + 2u64 < b.len() && b[i + 1u64] == '/' && b[i + 2u64] == '/' { return true }
         if line_start && c >= '0' && c <= '9' { return true }
         line_start = c == '\n' || (line_start && is_blank(c))
     }
@@ -184,9 +187,10 @@ priv fn em_close(b: [u8], from: u64, end: u64, mark: u8, n: u64) -> u64 {
     RICH_NONE
 }
 
-// For `[label](target)` with `[` at `at`: the index of `]` and the index past `)`.
-priv fn link_at(b: [u8], at: u64, end: u64) -> (u64, u64) {
-    let none = (RICH_NONE, 0u64)
+// For `[label](target)` with `[` at `at`: the index of `]`, the end of the target, which
+// starts two past it, and the index past `)`.
+priv fn link_at(b: [u8], at: u64, end: u64) -> (u64, u64, u64) {
+    let none = (RICH_NONE, 0u64, 0u64)
     let i = at + 1u64
     let depth: u64 = 0u64
     while i < end {
@@ -216,6 +220,7 @@ priv fn link_at(b: [u8], at: u64, end: u64) -> (u64, u64) {
         k += 1u64
     }
     if !target || k == url || k >= end { return none }
+    let url_end = k
     if is_blank(b[k]) {
         // An optional quoted title before the parenthesis.
         while k < end && is_blank(b[k]) { k += 1u64 }
@@ -225,14 +230,44 @@ priv fn link_at(b: [u8], at: u64, end: u64) -> (u64, u64) {
         k += 1u64
         if k >= end || b[k] != ')' { return none }
     }
-    (close, k + 1u64)
+    (close, url_end, k + 1u64)
 }
 
-priv fn push_span(mut rt: RichText, piece: view str, face: RichFace, link: bool) {
+// End of the web address at `at`, or `at` when there is none. Punctuation that closes the
+// sentence around it is left out, and so is a parenthesis it did not open.
+priv fn address_end(b: [u8], at: u64, end: u64) -> u64 {
+    let https = at + 8u64 < end && b[at] == 'h' && b[at + 1u64] == 't' && b[at + 2u64] == 't' && b[at + 3u64] == 'p'
+    if !https { return at }
+    let p = at + 4u64
+    if b[p] == 's' { p += 1u64 }
+    if p + 3u64 >= end || b[p] != ':' || b[p + 1u64] != '/' || b[p + 2u64] != '/' { return at }
+    let host = p + 3u64
+    let open: u64 = 0u64
+    let i = host
+    while i < end {
+        let c = b[i]
+        if c <= ' ' || c == '<' || c == '>' || c == '"' || c == '`' || c == '|' || c == '\\' { break }
+        if c == '(' { open += 1u64 }
+        if c == ')' {
+            if open == 0u64 { break }
+            open -= 1u64
+        }
+        i += 1u64
+    }
+    while i > host {
+        match b[i - 1u64] {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | ']' | '}' => i -= 1u64
+            _ => break
+        }
+    }
+    if i > host && (is_word(b[host]) || b[host] == '[' || b[host] >= 0x80u8) { i } else { at }
+}
+
+priv fn push_span(mut rt: RichText, piece: view str, face: RichFace, link: u64) {
     if piece.len() == 0u64 { return }
     let start = rt.text.len()
     std.text.push(mut rt.text, piece)
-    if face != RichFace.Body || link { rt.styled = true }
+    if face != RichFace.Body || link != RICH_NONE { rt.styled = true }
     rt.spans.push(RichSpan { start, end: rt.text.len(), face, link })
 }
 
@@ -247,7 +282,7 @@ fn rich_parse(src: str) -> RichText {
         let from = rt.text.len()
         parse_line(src, line, eol, mut rt)
         note_line(mut rt, from)
-        if eol < n { push_span(mut rt, "\n", .Body, false) }
+        if eol < n { push_span(mut rt, "\n", .Body, RICH_NONE) }
         line = eol + 1u64
     }
     rt
@@ -261,7 +296,7 @@ priv fn parse_line(src: str, from: u64, eol: u64, mut rt: RichText) {
     while i < eol {
         let c = b[i]
         let face = if m.em_end == RICH_NONE { RichFace.Body } else { m.em_face }
-        let link = m.link_end != RICH_NONE
+        let link = m.link
         if i == m.em_end {
             push_span(mut rt, src[plain..i], face, link)
             i += m.em_len
@@ -274,6 +309,7 @@ priv fn parse_line(src: str, from: u64, eol: u64, mut rt: RichText) {
             i = m.link_next
             plain = i
             m.link_end = RICH_NONE
+            m.link = RICH_NONE
             continue
         }
         // Nothing opened here may outlive what is already open.
@@ -310,22 +346,43 @@ priv fn parse_line(src: str, from: u64, eol: u64, mut rt: RichText) {
             i += r
             continue
         }
-        if c == '[' && !link && opens_after(b, i, from) {
-            let (close, next) = link_at(b, i, end)
+        if c == '[' && m.link_end == RICH_NONE && opens_after(b, i, from) {
+            let (close, url_end, next) = link_at(b, i, end)
             if close != RICH_NONE {
                 // `![alt](src)` reads as a link to the image.
                 let bang = i > plain && b[i - 1u64] == '!'
                 push_span(mut rt, src[plain..(if bang { i - 1u64 } else { i })], face, link)
                 m.link_end = close
                 m.link_next = next
+                // A target that can't be followed keeps its label as plain text.
+                let target: view str = src[close + 2u64..url_end]
+                if link_kind(target) != LinkKind.None {
+                    m.link = rt.targets.len()
+                    rt.targets.push(target.to_owned())
+                }
+                rt.styled = true
                 i += 1u64
+                plain = i
+                continue
+            }
+        }
+        if c == 'h' && m.link_end == RICH_NONE && (i == from || !is_word(b[i - 1u64])) {
+            let stop = address_end(b, i, end)
+            if stop > i {
+                // `<https://a.dev>` is an address in brackets that are only markup.
+                let boxed = i > plain && b[i - 1u64] == '<' && stop < end && b[stop] == '>'
+                push_span(mut rt, src[plain..(if boxed { i - 1u64 } else { i })], face, RICH_NONE)
+                let address: view str = src[i..stop]
+                push_span(mut rt, address, face, rt.targets.len())
+                rt.targets.push(address.to_owned())
+                i = if boxed { stop + 1u64 } else { stop }
                 plain = i
                 continue
             }
         }
         i += 1u64
     }
-    push_span(mut rt, src[plain..eol], .Body, false)
+    push_span(mut rt, src[plain..eol], .Body, RICH_NONE)
 }
 
 // Records the line just appended and splits off a leading "1. " or "2) ".
@@ -548,7 +605,7 @@ fn rich_wrap(rt: RichText, max_w: f32, measure: ([u8], RichFace) -> f32) -> Rich
         if numbered {
             let e = number_end(b, ln)
             let w = measure(b[ln.start..e], .Marker)
-            out.runs.push(RichRun { start: ln.start, end: e, span: RICH_NONE, x: inset, y: pen.y, w, face: .Marker, link: false })
+            out.runs.push(RichRun { start: ln.start, end: e, span: RICH_NONE, x: inset, y: pen.y, w, face: .Marker, link: RICH_NONE })
         }
         pen.left = if ln.hangs { inset + hang } else { 0.0 }
         pen.x = pen.left
@@ -594,7 +651,7 @@ fn RichType.font(ty: RichType, face: RichFace) -> ui.Font {
 }
 
 priv fn RichType.run_ink(ty: RichType, r: RichRun) -> ui.Color {
-    if r.link { return ty.link_ink }
+    if r.link != RICH_NONE { return ty.link_ink }
     match r.face {
         .Code => ty.code_ink
         .Marker => ty.marker_ink
@@ -662,7 +719,8 @@ fn sum_chars(mut v: ui.View<Msg>, t: [u8], font: ui.Font) -> f32 {
 // Same height and baselines as a `text_box` of these lines in `ty.body`.
 fn draw_rich(mut v: ui.View<Msg>, key: str, rt: RichText, laid: RichLaid, max_w: f32, ty: RichType) {
     let size = ty.body.size_pt
-    v.col(key, ui.Box { w: .Fixed { pt: max_w }, h: .Fixed { pt: laid.last_y + size * SF_LINE } }, { mut v =>
+    let hit_st = if rt.targets.is_empty() { ui.StyleId.none() } else { v.style(link_hit_style()) }
+    v.stack(key, ui.Box { w: .Fixed { pt: max_w }, h: .Fixed { pt: laid.last_y + size * SF_LINE } }, { mut v =>
         for r in laid.runs {
             let font = ty.font(r.face)
             // `trim_cap` centers capitals in the rect, so shifting by half the cap
@@ -676,6 +734,28 @@ fn draw_rich(mut v: ui.View<Msg>, key: str, rt: RichText, laid: RichLaid, max_w:
                 trim_cap: true
             })
         }
+        // One target per line a link runs over, laid on the painted text.
+        for i in 0u64..laid.runs.len() {
+            let r = laid.runs[i]
+            if r.link == RICH_NONE { continue }
+            let at = ui.Insets { left: r.x - 2.0, top: r.y - 1.0, right: 0.0, bottom: 0.0 }
+            v.col_ix(i, ui.Box { w: .Fixed { pt: r.x + r.w + 2.0 }, h: .Fixed { pt: r.y + LINK_HIT_H_PT - 1.0 }, pad: at }, { mut v =>
+                v.rect("open", ui.Box { w: .Fixed { pt: r.w + 4.0 }, h: .Fixed { pt: LINK_HIT_H_PT }, style: hit_st })
+                v.on_click(Msg.OpenLink { target: rt.targets[r.link].clone() })
+                v.describe_label("Open ${rt.text[r.start..r.end]}")
+            })
+        }
     })
     v.describe_label(rt.text)
+}
+
+priv const LINK_HIT_H_PT: f32 = 20.0
+
+fn link_hit_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(tk_link().with_alpha(0.14))
+        pressed_bg: .Some(tk_link().with_alpha(0.22))
+        radius: 4.0
+    }
 }

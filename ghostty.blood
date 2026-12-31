@@ -80,7 +80,7 @@ end run
 """
 }
 
-priv fn ghostty_run_checked(cmd: std.sys.Command, fallback: str) -> Result<(), str> needs { std.sys.Process } {
+fn run_checked(cmd: std.sys.Command, fallback: str) -> Result<(), str> needs { std.sys.Process } {
     let outcome: Result<(), str> = try {
         let _ = std.sys.Process.run(cmd)?
         let success: Result<(), str> = .Ok(())
@@ -117,7 +117,7 @@ pub fn launch_in_ghostty(command: str, placement: GhosttyPlacement) -> Result<()
     std.sys.arg(mut cmd, ghostty_placement_arg(placement))
     std.sys.arg(mut cmd, terminal_command)
     std.sys.arg(mut cmd, "")
-    ghostty_run_checked(cmd, "Ghostty launch failed.")
+    run_checked(cmd, "Ghostty launch failed.")
 }
 
 pub fn reveal_in_finder(path: str) -> Result<(), str> needs { std.sys.Process } {
@@ -127,7 +127,7 @@ pub fn reveal_in_finder(path: str) -> Result<(), str> needs { std.sys.Process } 
     let cmd = std.sys.command("/usr/bin/open")
     std.sys.arg(mut cmd, "-R")
     std.sys.arg(mut cmd, path)
-    ghostty_run_checked(cmd, "Finder reveal failed.")
+    run_checked(cmd, "Finder reveal failed.")
 }
 
 pub fn copy_to_clipboard(text: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {

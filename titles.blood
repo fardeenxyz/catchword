@@ -1,0 +1,222 @@
+namespace sessionfinder
+
+// Session titles. A tool's own name for a session wins; otherwise the title is the first
+// thing the person typed, without the context that tools and harnesses wrap around it.
+
+// ---------------------------------------------------------------------------
+// Wrapper tags
+// ---------------------------------------------------------------------------
+
+// The next real `tag` at or after `from`. One quoted in prose, like `<system-reminder>` in
+// backticks, is text about a tag and is skipped.
+fn find_tag(s: str, tag: str, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    let at = from
+    loop {
+        if at > s.len() { return .None }
+        let i = s.find_from(tag, at) catch { std.NotFound {} => return .None }
+        if i == 0u64 || !(b[i - 1u64] == '`' || b[i - 1u64] == '"' || b[i - 1u64] == '\'') { return .Some(i) }
+        at = i + tag.len()
+    }
+}
+
+// A thread moved between agents opens with a summary of the old one and ends with the
+// message that was actually sent.
+fn after_handoff(s: str) -> str {
+    let text = std.text.trim(s)
+    if !text.starts_with("Context handoff (") { return s.clone() }
+    let mark = "\nUser message:\n"
+    let last: Option<u64> = .None
+    let at: u64 = 0u64
+    loop {
+        let i = text.find_from(mark, at) catch { std.NotFound {} => break }
+        last = .Some(i)
+        at = i + mark.len()
+    }
+    let .Some(i) = last else { return s.clone() }
+    let sent = std.text.trim(text[i + mark.len()..])
+    if sent.is_empty() { s.clone() } else { sent }
+}
+
+// Blocks a tool adds for the model. Nothing in them was typed by the person.
+priv fn is_context_tag(name: str) -> bool {
+    match name {
+        "local-command-caveat" | "local-command-stdout" | "local-command-stderr" => true
+        "command-message" | "command-args" | "bash-stdout" | "bash-stderr" => true
+        "system-update" | "task-notification" | "user-prompt-submit-hook" => true
+        "user_info" | "git_status" | "project_layout" | "environment_details" => true
+        "ide_opened_file" | "ide_selection" | "INSTRUCTIONS" | "rules" => true
+        _ => false
+    }
+}
+
+// Notices that some tools log as if the person had sent them.
+priv fn is_notice(line: str) -> bool {
+    line.starts_with("High-cost model: ")
+        || line.starts_with("Deprecated model: ")
+        || line.starts_with("Optional native visuals are available;")
+        || line.starts_with("# AGENTS.md instructions for ")
+}
+
+priv fn drop_line(s: str) -> str {
+    let end = s.find("\n") ?? s.len()
+    std.text.trim(s[end..])
+}
+
+// `name` in `<name attr="x">`, or empty when `s` does not open with a tag.
+priv fn tag_name(s: str) -> str {
+    let b: [u8] = s
+    if b.len() < 3u64 || b[0u64] != '<' || !std.text.is_ascii_alpha(b[1u64]) { return "" }
+    let i: u64 = 1u64
+    while i < b.len() && (std.text.is_ascii_alnum(b[i]) || b[i] == '-' || b[i] == '_') { i += 1u64 }
+    if i < b.len() && (b[i] == '>' || b[i] == ' ' || b[i] == '\n' || b[i] == '/') { s[1u64..i] } else { "" }
+}
+
+priv fn attribute(tag: str, name: str) -> str {
+    let mark = "${name}=\""
+    let i = tag.find(mark) catch { std.NotFound {} => return "" }
+    let from = i + mark.len()
+    let end = tag.find_from("\"", from) catch { std.NotFound {} => return "" }
+    tag[from..end].clone()
+}
+
+// Text inside a wrapper is sometimes escaped for it.
+priv fn plain_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+// What the person asked, with wrappers around it removed. Empty when there is nothing of theirs.
+fn asked_text(raw: str) -> str {
+    let cur = std.text.trim(strip_system_reminders(raw))
+    for _step in 0u64..16u64 {
+        if cur.is_empty() { return "" }
+        if cur.starts_with("[T3 Code: ") || cur.starts_with("[Image") {
+            let end = cur.find("]") catch { std.NotFound {} => return "" }
+            cur = std.text.trim(cur[end + 1u64..])
+            continue
+        }
+        if is_notice(cur) {
+            cur = drop_line(cur)
+            continue
+        }
+        let name = tag_name(cur)
+        if name.is_empty() { return cur }
+        let gt = cur.find(">") catch { std.NotFound {} => return cur }
+        let close = "</${name}>"
+        let end_opt: Option<u64> = try { Option<u64>.Some(cur.find_from(close, gt)?) } catch { std.NotFound {} => .None }
+        let .Some(end) = end_opt else {
+            cur = if is_context_tag(name) { "" } else { std.text.trim(cur[gt + 1u64..]) }
+            continue
+        }
+        let inner = std.text.trim(cur[gt + 1u64..end])
+        let after = std.text.trim(cur[end + close.len()..])
+        if name == "command-name" {
+            // A bare "/model" says nothing about the session; "/goal ship it" does.
+            let args = if after.contains("<command-args>") { std.text.trim(unwrap_xml_tag(after, "<command-args>", "</command-args>")) } else { "" }
+            return if args.is_empty() { "" } else { "${inner} ${args}" }
+        }
+        if name == "skill" && after.is_empty() { return attribute(cur[0u64..gt + 1u64], "name").clone() }
+        // Words outside a wrapper are the request; the wrapper is what they are about.
+        cur = if is_context_tag(name) || !after.is_empty() { after } else { plain_entities(inner) }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Titles from session records
+// ---------------------------------------------------------------------------
+
+// Names tools give a session before they have a real one.
+fn is_placeholder_title(title: str) -> bool {
+    match ascii_lower(std.text.trim(title)) {
+        "" | "new session" | "new chat" | "new conversation" | "untitled" | "json" => true
+        _ => false
+    }
+}
+
+fn message_title(text: str) -> Option<str> { clean_title(asked_text(text)) }
+
+// The first text of a message that has something of the person's in it.
+priv fn content_title(content: std.json.Value) -> Option<str> {
+    if content.is_str() { return message_title(value_as_str(content) ?? "") }
+    if content.is_array() {
+        for i in 0u64..content.len() {
+            let .Some(item) = json_array_at(content, i) else { continue }
+            let text = json_str(item, "text") ?? ""
+            if message_title(text) is .Some(t) { return .Some(t) }
+        }
+        return .None
+    }
+    if content.is_object() { return message_title(json_str(content, "text") ?? "") }
+    .None
+}
+
+priv fn json_role(obj: std.json.Value) -> str {
+    if obj.get_view("message") is .Some(m) && m.is_object() {
+        if json_str(m.to_owned(), "role") is .Some(role) { return role }
+    }
+    json_str(obj, "role") ?? ""
+}
+
+// A name the tool stores in a record of its own.
+fn stored_title(obj: std.json.Value) -> Option<str> {
+    for key in ["sessionTitle", "title", "summary"] {
+        if json_str(obj, key) is .Some(raw) && !is_placeholder_title(raw) {
+            if clean_title(raw) is .Some(t) { return .Some(t) }
+        }
+    }
+    .None
+}
+
+// The title one record of a session gives, if any: a stored name, or the text of a message
+// the person sent. System prompts, replies, tool output and injected notes give none.
+fn record_title(obj: std.json.Value) -> Option<str> {
+    if (json_bool(obj, "isMeta") ?? false) || json_str(obj, "synthetic_reason").is_some() { return .None }
+    let role = json_role(obj)
+    let kind = json_str(obj, "type") ?? ""
+    if !role.is_empty() && role != "user" { return .None }
+    let from_person = role == "user" || kind == "user"
+    if !from_person {
+        match kind {
+            "queue-operation" | "attachment" | "system" | "assistant" | "tool" | "tool_result" | "reasoning" => return .None
+            _ => return stored_title(obj)
+        }
+    }
+    if obj.get_view("content") is .Some(c) {
+        if content_title(c.to_owned()) is .Some(t) { return .Some(t) }
+    }
+    if obj.get_view("message") is .Some(m) && m.is_object() {
+        if m.get_view("content") is .Some(c) { return content_title(c.to_owned()) }
+    }
+    .None
+}
+
+// Claude Code writes the name it shows as records of their own, again and again as the
+// session grows. A name the person chose beats a generated one; the latest of each wins.
+fn claude_named_title(objects: [std.json.Value]) -> Option<str> {
+    let chosen: Option<str> = .None
+    let generated: Option<str> = .None
+    for obj in objects {
+        match json_str(obj, "type") ?? "" {
+            "custom-title" => { if json_str(obj, "customTitle") is .Some(t) { chosen = clean_title(t) } }
+            "ai-title" => { if json_str(obj, "aiTitle") is .Some(t) { generated = clean_title(t) } }
+            _ => {}
+        }
+    }
+    if chosen.is_some() { chosen } else { generated }
+}
+
+// The first request in a Codex rollout.
+fn codex_rollout_title(objects: [std.json.Value]) -> Option<str> {
+    for obj in objects {
+        let .Some(payload) = obj.get_view("payload") else { continue }
+        if !payload.is_object() { continue }
+        let p = payload.to_owned()
+        if (json_str(p, "role") ?? "") != "user" { continue }
+        if p.get_view("content") is .Some(c) {
+            if content_title(c.to_owned()) is .Some(t) { return .Some(t) }
+        }
+    }
+    .None
+}

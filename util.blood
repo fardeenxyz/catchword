@@ -145,43 +145,20 @@ pub fn collapse_newlines(s: str) -> str {
 
 // Removes a paired XML block `<tag>...</tag>` cleanly; zero-alloc fast path if absent.
 pub fn strip_xml_block(s: str, open_tag: str, close_tag: str) -> str {
-    let first_opt: Option<u64> = try {
-        Option<u64>.Some(s.find(open_tag)?)
-    } catch {
-        std.NotFound {} => .None
-    }
-    let first = match first_opt {
-        .Some(v) => v,
-        .None => return s.clone(),
-    }
+    let .Some(first) = find_tag(s, open_tag, 0u64) else { return s.clone() }
     let out = std.bytes.Bytes.with_capacity(s.len())
     let bytes: [u8] = s
     let pos: u64 = 0
     let open = first
     loop {
-        let close_opt: Option<u64> = try {
-            Option<u64>.Some(s.find_from(close_tag, open + open_tag.len())?)
-        } catch {
-            std.NotFound {} => .None
-        }
-        let close = match close_opt {
-            .Some(v) => v,
-            .None => break,
-        }
+        let .Some(close) = find_tag(s, close_tag, open + open_tag.len()) else { break }
         if open > pos {
             out.push_bytes(bytes[pos..open])
             out.push_byte(32u8)
         }
         pos = close + close_tag.len()
-        let next_opt: Option<u64> = try {
-            Option<u64>.Some(s.find_from(open_tag, pos)?)
-        } catch {
-            std.NotFound {} => .None
-        }
-        open = match next_opt {
-            .Some(v) => v,
-            .None => break,
-        }
+        let .Some(next) = find_tag(s, open_tag, pos) else { break }
+        open = next
     }
     if pos < bytes.len() {
         out.push_bytes(bytes[pos..bytes.len()])
@@ -191,24 +168,11 @@ pub fn strip_xml_block(s: str, open_tag: str, close_tag: str) -> str {
 
 // Unwraps `<tag>INNER</tag>` returning INNER if present.
 pub fn unwrap_xml_tag(s: str, open_tag: str, close_tag: str) -> str {
-    let open_opt: Option<u64> = try {
-        Option<u64>.Some(s.find(open_tag)?)
-    } catch {
-        std.NotFound {} => .None
-    }
-    let open = match open_opt {
-        .Some(v) => v,
-        .None => return s.clone(),
-    }
+    let .Some(open) = find_tag(s, open_tag, 0u64) else { return s.clone() }
     let inner_start = open + open_tag.len()
-    let close_opt: Option<u64> = try {
-        Option<u64>.Some(s.find_from(close_tag, inner_start)?)
-    } catch {
-        std.NotFound {} => .None
-    }
-    match close_opt {
-        .Some(close) if close >= inner_start => s[inner_start..close].clone(),
-        _ => s[inner_start..].clone(),
+    match find_tag(s, close_tag, inner_start) {
+        .Some(close) => s[inner_start..close].clone(),
+        .None => s[inner_start..].clone(),
     }
 }
 
@@ -220,8 +184,9 @@ pub fn strip_system_reminders(s: str) -> str {
     } catch {
         std.NotFound {} => false
     }
-    if !has_lt { return s.clone() }
-    let cur = strip_xml_block(s, "<system-reminder>", "</system-reminder>")
+    if !has_lt { return after_handoff(s) }
+    let cur = after_handoff(s)
+    cur = strip_xml_block(cur, "<system-reminder>", "</system-reminder>")
     cur = strip_xml_block(cur, "<t3_code_instructions>", "</t3_code_instructions>")
     cur = strip_xml_block(cur, "<environment_context>", "</environment_context>")
     cur = strip_xml_block(cur, "<permissions instructions>", "</permissions instructions>")
@@ -229,29 +194,22 @@ pub fn strip_system_reminders(s: str) -> str {
     cur = strip_xml_block(cur, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>")
     cur = strip_xml_block(cur, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>")
     cur = strip_xml_block(cur, "<runtime_info>", "</runtime_info>")
-    // If wrapped in <user_request> or <USER_REQUEST>, extract the clean human request.
-    if cur.contains("<user_request>") {
+    // A tag around the request itself: keep what is inside.
+    if find_tag(cur, "<user_query>", 0u64) is .Some(_) {
+        let inner = unwrap_xml_tag(cur, "<user_query>", "</user_query>")
+        let trimmed = std.text.trim(inner)
+        if !trimmed.is_empty() { cur = trimmed }
+    } else if find_tag(cur, "<user_request>", 0u64) is .Some(_) {
         let inner = unwrap_xml_tag(cur, "<user_request>", "</user_request>")
         let trimmed = std.text.trim(inner)
         if !trimmed.is_empty() { cur = trimmed }
-    } else if cur.contains("<USER_REQUEST>") {
+    } else if find_tag(cur, "<USER_REQUEST>", 0u64) is .Some(_) {
         let inner = unwrap_xml_tag(cur, "<USER_REQUEST>", "</USER_REQUEST>")
         let trimmed = std.text.trim(inner)
         if !trimmed.is_empty() { cur = trimmed }
     }
-    // Strip any stray Context handoff prefix blocks if followed by "User message:\n".
-    if cur.starts_with("Context handoff (") {
-        let um_opt: Option<u64> = try {
-            Option<u64>.Some(cur.find("\nUser message:\n")?)
-        } catch {
-            std.NotFound {} => .None
-        }
-        if um_opt is .Some(ix) {
-            let tail = std.text.trim(cur[ix + 15u64..])
-            if !tail.is_empty() { cur = tail }
-        }
-    }
-    cur
+    // Reminders can come before a handoff, so look again now that they are gone.
+    after_handoff(cur)
 }
 
 // Single-pass early-terminating title cleaner (capped at 120 chars).

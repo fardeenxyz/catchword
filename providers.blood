@@ -79,7 +79,7 @@ pub fn scan_sessions_incremental(
 
     let (r_claude, r_codex, r_opencode, r_factory, r_pi, r_cmd, r_grok) = scope {
         let t_claude = fork { scan_claude_incremental(home, execs.claude, cached_claude) }
-        let t_codex = fork { scan_codex_incremental(home, execs.codex, cached_codex.len(), codex_wm) }
+        let t_codex = fork { scan_codex_incremental(home, execs.codex, cached_codex, codex_wm) }
         let t_opencode = fork { scan_opencode_incremental(home, execs.opencode, cached_opencode, opencode_wm) }
         let t_factory = fork { scan_factory_incremental(home, execs.droid, cached_factory) }
         let t_pi = fork { scan_pi_incremental(home, execs.pi, cached_pi) }
@@ -155,7 +155,7 @@ pub fn scan_provider(provider: AgentProvider) -> Vec<AgentSession> needs { std.s
     let empty = Vec.new<AgentSession>()
     match provider {
         AgentProvider.Claude => scan_claude_incremental(home, execs.claude, empty).sessions,
-        AgentProvider.Codex => scan_codex_incremental(home, execs.codex, 0u64, .None).sessions,
+        AgentProvider.Codex => scan_codex_incremental(home, execs.codex, Vec.new<AgentSession>(), .None).sessions,
         AgentProvider.OpenCode => scan_opencode_incremental(home, execs.opencode, empty, .None).sessions,
         AgentProvider.Factory => scan_factory_incremental(home, execs.droid, empty).sessions,
         AgentProvider.Pi => scan_pi_incremental(home, execs.pi, empty).sessions,
@@ -322,61 +322,6 @@ fn scan_text_content(v: std.json.Value) -> Option<str> {
     }
 }
 
-fn scan_title_from_object(obj: std.json.Value) -> Option<str> {
-    let named: Option<str> = json_str(obj, "sessionTitle")
-    if named.is_none() { named = json_str(obj, "title") }
-    if named.is_none() { named = json_str(obj, "summary") }
-    if named is .Some(raw) {
-        let cleaned = clean_title(raw)
-        if cleaned.is_some() { return cleaned }
-    }
-
-    match obj.get_view("content") {
-        .Some(content_view) => {
-            if content_view.is_str() {
-                if value_as_str(content_view.to_owned()) is .Some(raw) {
-                    let cleaned = clean_title(raw)
-                    if cleaned.is_some() { return cleaned }
-                }
-            } else if content_view.is_array() || content_view.is_object() {
-                let content = content_view.to_owned()
-                if scan_text_content(content) is .Some(text) {
-                    let cleaned = clean_title(text)
-                    if cleaned.is_some() { return cleaned }
-                }
-            }
-        }
-        .None => {}
-    }
-
-    match obj.get_view("message") {
-        .Some(message) => {
-            if message.is_object() {
-                match message.get_view("content") {
-                    .Some(content_view) => {
-                        if content_view.is_str() {
-                            if value_as_str(content_view.to_owned()) is .Some(raw) {
-                                let cleaned = clean_title(raw)
-                                if cleaned.is_some() { return cleaned }
-                            }
-                        } else if content_view.is_array() || content_view.is_object() {
-                            let content = content_view.to_owned()
-                            if scan_text_content(content) is .Some(text) {
-                                let cleaned = clean_title(text)
-                                if cleaned.is_some() { return cleaned }
-                            }
-                        }
-                    }
-                    .None => {}
-                }
-            }
-        }
-        .None => {}
-    }
-
-    .None
-}
-
 fn scan_exists(path: str) -> bool needs { std.sys.Fs } {
     let result: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path)? }
     match result {
@@ -468,17 +413,30 @@ fn scan_json_lines_head(path: str, max_lines: u64, max_bytes: u64) -> JsonLinesH
     }
 }
 
+fn scan_json_lines_tail(path: str, max_bytes: u64) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out = Vec.new<std.json.Value>()
+    let .Some(tail) = read_file_tail_lines(path, max_bytes) else { return out }
+    let data: [u8] = tail.text
+    let start: u64 = 0u64
+    for i in 0u64..=data.len() {
+        if i < data.len() && data[i] != '\n' { continue }
+        if i > start && json_parse(data[start..i]) is .Some(value) && value.is_object() { out.push(move value) }
+        start = i + 1u64
+    }
+    out
+}
+
 fn scan_first_conversation_title(path: str) -> Option<str> needs { std.sys.Fs } {
     let head = scan_json_lines_head(path, 40u64, scan_head_initial_bytes)
     for i in 0..head.objects.len() {
-        if scan_title_from_object(head.objects[i]) is .Some(title) {
+        if record_title(head.objects[i]) is .Some(title) {
             return .Some(title)
         }
     }
     if head.file_size > scan_head_initial_bytes {
         let head2 = scan_json_lines_head(path, 40u64, scan_head_fallback_bytes)
         for i in 0..head2.objects.len() {
-            if scan_title_from_object(head2.objects[i]) is .Some(title) {
+            if record_title(head2.objects[i]) is .Some(title) {
                 return .Some(title)
             }
         }
@@ -716,7 +674,7 @@ fn extract_claude_fields(
             if json_str(object, "model") is .Some(value) { model = .Some(value) }
         }
         if title_opt.is_none() {
-            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+            if record_title(object) is .Some(value) { title_opt = .Some(value) }
         }
         updated = scan_max_date(updated, json_date(object, "timestamp"))
         updated = scan_max_date(updated, json_date(object, "updatedAt"))
@@ -724,6 +682,7 @@ fn extract_claude_fields(
             message_count += 1i64
         }
     }
+    if claude_named_title(objects) is .Some(name) { title_opt = .Some(name) }
 
     ClaudeExtracted {
         session_id,
@@ -786,6 +745,12 @@ fn scan_claude_incremental(
 
         if obj_count == 0u64 { continue }
 
+        if file_size > scan_head_initial_bytes {
+            // Names are written again near the end of a long file, and the last one is current.
+            if claude_named_title(scan_json_lines_tail(file.path, scan_head_initial_bytes)) is .Some(name) {
+                ext.title_opt = .Some(name)
+            }
+        }
         let title = ext.title_opt ?? "Claude session ${value_prefix8(ext.session_id)}"
         let command = make_command(executable, ["--resume", ext.session_id.clone()], ext.cwd)
         let id = make_session_id(AgentProvider.Claude, ext.session_id, file.path)
@@ -925,17 +890,15 @@ fn extract_factory_fields(
 
         let first_title: Option<str> = json_str(first, "sessionTitle")
         if first_title.is_none() { first_title = json_str(first, "title") }
-        if first_title is .Some(raw) { title_opt = clean_title(raw) }
+        if first_title is .Some(raw) && !is_placeholder_title(raw) { title_opt = clean_title(raw) }
         cwd = json_str(first, "cwd")
     }
 
     for oi in 0..objects.len() {
+        // Ids past the first record belong to messages, not to the session.
         let object = objects[oi]
-        if json_str(object, "id") is .Some(value) { session_id = value }
-        else if json_str(object, "sessionId") is .Some(value) { session_id = value }
-        else if json_str(object, "session_id") is .Some(value) { session_id = value }
         if title_opt.is_none() {
-            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+            if record_title(object) is .Some(value) { title_opt = .Some(value) }
         }
         if cwd.is_none() {
             if json_str(object, "cwd") is .Some(value) { cwd = .Some(value) }
@@ -1078,7 +1041,7 @@ fn extract_pi_fields(
             }
         }
         if title_opt.is_none() {
-            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+            if record_title(object) is .Some(value) { title_opt = .Some(value) }
         }
         updated = scan_max_date(updated, json_date(object, "timestamp"))
         if scan_str_equals(object, "role", "user") || scan_message_role_is(object, "user") {
@@ -1358,12 +1321,23 @@ limit 10000
 // Codex
 // ---------------------------------------------------------------------------
 
+// Threads Codex never named, such as spawned agents. The rollout is read once; after that
+// the title comes from the catalog.
+fn scan_codex_rollout_title(path: str, cached: [AgentSession], cached_by_path: Map<str, u64>) -> Option<str> needs { std.sys.Fs } {
+    if cached_by_path.lookup(path) is .Some(ci) && !scan_is_generic_title(cached[ci].title, cached[ci].session_id) {
+        return .Some(cached[ci].title.clone())
+    }
+    codex_rollout_title(scan_json_lines_head(path, 40u64, scan_head_fallback_bytes).objects)
+}
+
 fn scan_codex_incremental(
     home: str,
     executable: str,
-    cached_count: u64,
+    cached: Vec<AgentSession>,
     cached_db_watermark: Option<FileStamp>,
 ) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let cached_count = cached.len()
+    let cached_by_path = build_cache_index(cached.view_of())
     let database = path_join(home, ".codex/state_5.sqlite")
     let stamp = match scan_sqlite_stamp(database) {
         .Some(s) => s,
@@ -1390,7 +1364,7 @@ fn scan_codex_incremental(
 
     let primary_query = """
 select id,
-       replace(replace(replace(coalesce(nullif(title, ''), nullif(first_user_message, ''), nullif(preview, ''), id), char(9), ' '), char(10), ' '), char(13), ' '),
+       replace(replace(replace(coalesce(nullif(name, ''), nullif(title, ''), nullif(first_user_message, ''), nullif(preview, ''), id), char(9), ' '), char(10), ' '), char(13), ' '),
        replace(replace(replace(cwd, char(9), ' '), char(10), ' '), char(13), ' '),
        coalesce(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000),
        coalesce(model, ''),
@@ -1421,11 +1395,11 @@ limit 10000
     for ri in 0..rows.len() {
         if rows[ri].len() < 4u64 { continue }
         let session_id = rows[ri][0].clone()
-        let title_opt = clean_title(rows[ri][1])
-        let title = match title_opt {
-            .Some(t) => if t == session_id { "Codex session ${value_prefix8(session_id)}" } else { t }
-            .None => "Codex session ${value_prefix8(session_id)}"
+        let title_opt: Option<str> = if rows[ri][1] == session_id { .None } else { message_title(rows[ri][1]) }
+        if title_opt.is_none() && rows[ri].len() > 5u64 && !rows[ri][5].is_empty() {
+            title_opt = scan_codex_rollout_title(rows[ri][5], cached.view_of(), cached_by_path)
         }
+        let title = title_opt ?? "Codex session ${value_prefix8(session_id)}"
         let cwd: Option<str> = .None
         if !rows[ri][2].is_empty() { cwd = .Some(rows[ri][2].clone()) }
         let updated = parse_timestamp(rows[ri][3])
@@ -1490,7 +1464,7 @@ fn extract_command_code_fields(
         let object = objects[oi]
         if json_str(object, "sessionId") is .Some(value) { session_id = value }
         if title_opt.is_none() {
-            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+            if record_title(object) is .Some(value) { title_opt = .Some(value) }
         }
         updated = scan_max_date(updated, json_date(object, "timestamp"))
         if git_branch.is_none() {
