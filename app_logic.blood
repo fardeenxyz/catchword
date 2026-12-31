@@ -1,0 +1,508 @@
+namespace sessionfinder
+
+// Pure state helpers shared by the UI and worker layers.
+
+priv const DISPLAY_TITLE_MAX_CHARS: u64 = 64u64
+priv const DISPLAY_DIR_MAX_CHARS: u64 = 48u64
+
+pub fn provider_index(p: AgentProvider) -> u64 {
+    match p {
+        AgentProvider.Claude => 0u64
+        AgentProvider.Codex => 1u64
+        AgentProvider.OpenCode => 2u64
+        AgentProvider.Factory => 3u64
+        AgentProvider.Pi => 4u64
+        AgentProvider.CommandCode => 5u64
+        AgentProvider.Grok => 6u64
+    }
+}
+
+pub fn provider_from_index(i: u64) -> Option<AgentProvider> {
+    match i {
+        0u64 => .Some(AgentProvider.Claude)
+        1u64 => .Some(AgentProvider.Codex)
+        2u64 => .Some(AgentProvider.OpenCode)
+        3u64 => .Some(AgentProvider.Factory)
+        4u64 => .Some(AgentProvider.Pi)
+        5u64 => .Some(AgentProvider.CommandCode)
+        6u64 => .Some(AgentProvider.Grok)
+        _ => .None
+    }
+}
+
+pub fn provider_filter_slot(p: Option<AgentProvider>) -> u64 {
+    match p {
+        .Some(v) => provider_index(v) + 1u64,
+        .None => 0u64,
+    }
+}
+
+pub fn provider_filter_from_slot(slot: u64) -> Option<AgentProvider> {
+    if slot == 0u64 { return .None }
+    provider_from_index(slot - 1u64)
+}
+
+pub fn provider_counts(sessions: [AgentSession]) -> [u64; 7] {
+    let counts: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for i in 0..sessions.len() {
+        let ix = provider_index(sessions[i].provider)
+        if ix < 7u64 {
+            counts[ix] = counts[ix] + 1u64
+        }
+    }
+    counts
+}
+
+pub fn count_for_provider(sessions: [AgentSession], provider: AgentProvider) -> u64 {
+    let counts = provider_counts(sessions)
+    counts[provider_index(provider)]
+}
+
+pub fn query_tokens(query: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let normalized = collapse_ws(ascii_lower(std.text.trim(query)))
+    if normalized.is_empty() { return out }
+    let parts = std.text.split(normalized, " ")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+priv fn push_lower_bytes(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    loop {
+        if i >= len { break }
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            if i > start { out.push_bytes(bytes[start..i]) }
+            out.push_byte(b + 32u8)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < len {
+        out.push_bytes(bytes[start..len])
+    }
+}
+
+pub fn session_haystack(s: AgentSession) -> str {
+    let cap = s.title.len() + s.session_id.len() + 64u64
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    push_lower_bytes(mut buf, s.title)
+    buf.push_byte(32u8)
+    push_lower_bytes(mut buf, s.provider.display_name())
+    buf.push_byte(32u8)
+    push_lower_bytes(mut buf, s.provider.raw_value())
+    buf.push_byte(32u8)
+    push_lower_bytes(mut buf, s.session_id)
+    if s.working_directory is .Some(dir) {
+        buf.push_byte(32u8)
+        push_lower_bytes(mut buf, dir)
+    }
+    if s.model is .Some(model) {
+        buf.push_byte(32u8)
+        push_lower_bytes(mut buf, model)
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn haystack_matches_tokens(haystack: str, tokens: [str]) -> bool {
+    if tokens.len() == 0 { return true }
+    for i in 0..tokens.len() {
+        if !haystack.contains(tokens[i]) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Precomputed per-session display & O(1) lookup helpers
+// ---------------------------------------------------------------------------
+
+// Single-pass whitespace-collapsing title formatter capped at `max_chars` codepoints.
+priv fn format_title_display(s: str, max_chars: u64) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    if len == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(if len < max_chars + 16u64 { len } else { max_chars + 16u64 })
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    let need_space = false
+    let truncated = false
+    loop {
+        while i < len && is_space_byte(bytes[i]) { i += 1u64 }
+        if i >= len { break }
+        if !out.is_empty() { need_space = true }
+        while i < len && !is_space_byte(bytes[i]) {
+            if chars >= max_chars {
+                truncated = true
+                break
+            }
+            if need_space {
+                out.push_byte(32u8)
+                chars += 1u64
+                need_space = false
+                if chars >= max_chars {
+                    truncated = true
+                    break
+                }
+            }
+            let b = bytes[i]
+            let step: u64 = if b < 0x80u8 { 1u64 }
+                else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+                else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+                else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+                else { 1u64 }
+            let end = if i + step > len { len } else { i + step }
+            out.push_bytes(bytes[i..end])
+            chars += 1u64
+            i = end
+        }
+        if truncated { break }
+    }
+    if out.is_empty() { return "" }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if truncated && max_chars > 3u64 {
+        let cut = char_boundary_at(text, max_chars - 3u64)
+        let tb: [u8] = text
+        let res = std.bytes.Bytes.with_capacity(cut + 3u64)
+        res.push_bytes(tb[0..cut])
+        res.push_str("...")
+        return std.text.from_utf8_lossy(res.view_of())
+    }
+    text
+}
+
+priv fn middle_truncate_display(s: str, max_chars: u64) -> str {
+    let count = char_count(s)
+    if count <= max_chars || max_chars <= 3u64 { return s.clone() }
+    let avail = max_chars - 3u64
+    let head_chars = avail / 2u64
+    let tail_chars = avail - head_chars
+    let head_b = char_boundary_at(s, head_chars)
+    let tail_start = char_boundary_at(s, count - tail_chars)
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(head_b + 3u64 + (sb.len() - tail_start))
+    out.push_bytes(sb[0..head_b])
+    out.push_str("...")
+    out.push_bytes(sb[tail_start..sb.len()])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_short_dir(dir: str, max_chars: u64) -> str {
+    if dir.is_empty() { return "" }
+    let display = if dir.starts_with("/Users/") {
+        let rest = dir[7u64..]
+        let slash_opt: Option<u64> = try {
+            Option<u64>.Some(std.text.find_from(rest, "/", 0u64)?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        match slash_opt {
+            .Some(ix) => {
+                let tail = rest[ix..]
+                if tail.len() > 0u64 { "~${tail}" } else { "~" }
+            }
+            .None => "~",
+        }
+    } else {
+        dir.clone()
+    }
+    middle_truncate_display(display, max_chars)
+}
+
+priv fn format_msg_label(count: Option<i64>) -> str {
+    match count {
+        .Some(n) if n > 0i64 => {
+            let out = ""
+            std.text.push_i64(mut out, n)
+            out
+        }
+        _ => "",
+    }
+}
+
+pub fn build_session_displays(sessions: [AgentSession], now_ns: i64, tz_offset_s: i64) -> Vec<SessionDisplay> {
+    let n = sessions.len()
+    let out = Vec.with_capacity<SessionDisplay>(n)
+    let now_ts = std.time.Timestamp { ns: now_ns }
+    for i in 0..n {
+        let s = sessions[i]
+        let title_display = format_title_display(s.title, DISPLAY_TITLE_MAX_CHARS)
+        let repo_name = match s.working_directory {
+            .Some(dir) if !dir.is_empty() => repo_basename(dir),
+            _ => "",
+        }
+        let short_dir = match s.working_directory {
+            .Some(dir) if !dir.is_empty() => format_short_dir(dir, DISPLAY_DIR_MAX_CHARS),
+            _ => "",
+        }
+        let msg_label = format_msg_label(s.message_count)
+        let time_label = match s.last_updated {
+            .Some(ts) => format_relative_compact(ts, now_ts, tz_offset_s),
+            .None => "",
+        }
+        let haystack_lower = session_haystack(s)
+        out.push(SessionDisplay {
+            title_display,
+            repo_name,
+            short_dir,
+            msg_label,
+            time_label,
+            haystack_lower,
+        })
+    }
+    out
+}
+
+pub fn refresh_display_times(sessions: [AgentSession], mut displays: Vec<SessionDisplay>, now_ns: i64, tz_offset_s: i64) {
+    let now_ts = std.time.Timestamp { ns: now_ns }
+    let n = if sessions.len() < displays.len() { sessions.len() } else { displays.len() }
+    for i in 0..n {
+        displays[i].time_label = match sessions[i].last_updated {
+            .Some(ts) => format_relative_compact(ts, now_ts, tz_offset_s),
+            .None => "",
+        }
+    }
+}
+
+pub fn build_session_id_map(sessions: [AgentSession]) -> Map<str, u64> {
+    let n = sessions.len()
+    let map = Map.with_capacity<str, u64>(n)
+    for i in 0..n {
+        if !map.contains(sessions[i].id) {
+            map.insert(sessions[i].id.clone(), i)
+        }
+    }
+    map
+}
+
+// Fast keystroke filter: uses precomputed `displays[i].haystack_lower` with zero
+// per-session string allocations and merges `transcript_hits` in O(H) via
+// `id_map` + a `seen` bitset.
+pub fn visible_session_indices_fast(
+    sessions: [AgentSession],
+    displays: [SessionDisplay],
+    id_map: Map<str, u64>,
+    provider_filter: Option<AgentProvider>,
+    query: str,
+    transcript_hits: [TranscriptSearchHit],
+) -> Vec<u64> {
+    let n = sessions.len()
+    let out = Vec.with_capacity<u64>(n)
+    let trimmed = std.text.trim(query)
+    if trimmed.is_empty() {
+        match provider_filter {
+            .None => {
+                for i in 0..n { out.push(i) }
+            }
+            .Some(want) => {
+                for i in 0..n {
+                    if sessions[i].provider == want { out.push(i) }
+                }
+            }
+        }
+        return out
+    }
+    let tokens = query_tokens(trimmed)
+    let tok_view = tokens.view_of()
+    let has_tokens = tok_view.len() > 0u64
+    let normalized_query = if has_tokens { "" } else { ascii_lower(trimmed) }
+    let has_hits = transcript_hits.len() > 0u64
+    let seen = Vec.new<bool>()
+    if has_hits {
+        seen = Vec.with_capacity<bool>(n)
+        for _ in 0..n { seen.push(false) }
+    }
+    let disp_len = displays.len()
+    for i in 0..n {
+        if provider_filter is .Some(want) {
+            if sessions[i].provider != want { continue }
+        }
+        let matched = if i < disp_len {
+            if has_tokens {
+                haystack_matches_tokens(displays[i].haystack_lower, tok_view)
+            } else {
+                displays[i].haystack_lower.contains(normalized_query)
+            }
+        } else {
+            let haystack = session_haystack(sessions[i])
+            if has_tokens {
+                haystack_matches_tokens(haystack, tok_view)
+            } else {
+                haystack.contains(normalized_query)
+            }
+        }
+        if matched {
+            out.push(i)
+            if has_hits { seen[i] = true }
+        }
+    }
+    if has_hits {
+        for h in 0..transcript_hits.len() {
+            if id_map.lookup(transcript_hits[h].session_id) is .Some(idx) {
+                if idx < n && !seen[idx] {
+                    if provider_filter is .Some(want) {
+                        if sessions[idx].provider != want { continue }
+                    }
+                    seen[idx] = true
+                    out.push(idx)
+                }
+            }
+        }
+    }
+    out
+}
+
+// Computes the visible session indices for the current provider filter and query.
+// Metadata matches come first in catalog order, followed by transcript-only hits
+// in full-text ranking order.
+pub fn visible_session_indices(
+    sessions: [AgentSession],
+    provider_filter: Option<AgentProvider>,
+    query: str,
+    hits: [TranscriptSearchHit],
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let trimmed = std.text.trim(query)
+    let tokens = query_tokens(query)
+    let normalized_query = ascii_lower(trimmed)
+    let searching = !trimmed.is_empty()
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        if provider_filter is .Some(want) {
+            if s.provider != want { continue }
+        }
+        if !searching {
+            out.push(i)
+            continue
+        }
+        let haystack = session_haystack(s)
+        let matched = if tokens.len() > 0 {
+            haystack_matches_tokens(haystack, tokens)
+        } else {
+            haystack.contains(normalized_query)
+        }
+        if matched { out.push(i) }
+    }
+    if searching && hits.len() > 0 {
+        for h in 0..hits.len() {
+            let hit_id = hits[h].session_id
+            for i in 0..sessions.len() {
+                let s = sessions[i]
+                if s.id != hit_id { continue }
+                if provider_filter is .Some(want) {
+                    if s.provider != want { continue }
+                }
+                if !out.contains(i) { out.push(i) }
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn snippet_map(hits: [TranscriptSearchHit]) -> Map<str, str> {
+    let map = Map.with_capacity<str, str>(hits.len())
+    for i in 0..hits.len() {
+        match hits[i].snippet {
+            .Some(sn) => {
+                map.insert(hits[i].session_id.clone(), sn.clone())
+            }
+            .None => {}
+        }
+    }
+    map
+}
+
+pub fn relative_label(ts: std.time.Timestamp, now_ns: i64) -> str {
+    format_relative(ts, std.time.Timestamp { ns: now_ns })
+}
+
+pub fn status_text(session_count: u64, scanning: bool, indexing_done: u64, indexing_total: u64) -> str {
+    if scanning {
+        return "Scanning local session stores..."
+    }
+    if indexing_total > 0u64 && indexing_done < indexing_total {
+        return "Indexing transcripts ${indexing_done}/${indexing_total}"
+    }
+    let noun = if session_count == 1u64 { "session" } else { "sessions" }
+    "${session_count} ${noun}"
+}
+
+pub fn command_preview(s: AgentSession) -> str {
+    match s.resume_command {
+        .Some(cmd) => cmd.clone(),
+        .None => "(no resume command available for this session)"
+    }
+}
+
+test "precomputed displays, refresh_display_times, and fast filtering" {
+    let now_ns = 1_700_000_000_000_000_000i64
+    let s1 = AgentSession.new(AgentProvider.Claude, "a1", "  Fix\n\tGhostty   launcher  ", "/tmp/a.jsonl")
+    s1.working_directory = .Some("/Users/dev/Developer/session-finder")
+    s1.model = .Some("claude-opus")
+    s1.message_count = .Some(16i64)
+    s1.last_updated = .Some(std.time.Timestamp { ns: now_ns - 120_000_000_000i64 })
+
+    let s2 = AgentSession.new(AgentProvider.Codex, "b2", "Database tuning", "/tmp/b.jsonl")
+    s2.working_directory = .Some("/Users/dev/other")
+    s2.message_count = .Some(0i64)
+    s2.last_updated = .Some(std.time.Timestamp { ns: now_ns - 7_200_000_000_000i64 })
+
+    let sessions = Vec.new<AgentSession>()
+    sessions.push(s1.clone())
+    sessions.push(s2.clone())
+
+    let displays = build_session_displays(sessions.view_of(), now_ns, 0i64)
+    assert displays.len() == 2u64
+    assert displays[0].title_display == "Fix Ghostty launcher"
+    assert displays[0].repo_name == "session-finder"
+    assert displays[0].short_dir == "~/Developer/session-finder"
+    assert displays[0].msg_label == "16"
+    assert displays[0].time_label == "2m"
+    assert displays[0].haystack_lower.contains("ghostty")
+    assert displays[0].haystack_lower.contains("claude-opus")
+
+    assert displays[1].msg_label == ""
+    assert displays[1].time_label == "2h"
+
+    refresh_display_times(sessions.view_of(), mut displays, now_ns + 180_000_000_000i64, 0i64)
+    assert displays[0].time_label == "5m"
+
+    let id_map = build_session_id_map(sessions.view_of())
+    assert id_map.lookup(s1.id) == .Some(0u64)
+    assert id_map.lookup(s2.id) == .Some(1u64)
+
+    let hits = Vec.new<TranscriptSearchHit>()
+    hits.push(TranscriptSearchHit { session_id: s1.id.clone(), snippet: .Some("dup hit") })
+    hits.push(TranscriptSearchHit { session_id: s2.id.clone(), snippet: .Some("transcript match") })
+
+    // Metadata match on s1 + deduplicated O(H) transcript hit merge on s2.
+    let vis = visible_session_indices_fast(
+        sessions.view_of(),
+        displays.view_of(),
+        id_map,
+        .None,
+        "ghostty",
+        hits.view_of(),
+    )
+    assert vis.len() == 2u64
+    assert vis[0] == 0u64
+    assert vis[1] == 1u64
+
+    // Provider filter still applies to transcript hits.
+    let claude_only = visible_session_indices_fast(
+        sessions.view_of(),
+        displays.view_of(),
+        id_map,
+        .Some(AgentProvider.Claude),
+        "ghostty",
+        hits.view_of(),
+    )
+    assert claude_only.len() == 1u64
+    assert claude_only[0] == 0u64
+}

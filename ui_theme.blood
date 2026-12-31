@@ -1,0 +1,89 @@
+namespace sessionfinder
+
+// Design tokens and the few controls every surface shares.
+//
+// One neutral ramp, no tint. Color is reserved for provider marks, links and
+// problems. Four text sizes: 11 meta, 13 interface, 14 reading, 15 heading.
+
+// Surfaces
+fn tk_sidebar() -> ui.Color { ui.Color.from_rgb(0x161616u32, 1.0) }
+fn tk_content() -> ui.Color { ui.Color.from_rgb(0x1C1C1Cu32, 1.0) }
+fn tk_raised() -> ui.Color { ui.Color.from_rgb(0x282828u32, 1.0) }     // user message, code, field
+fn tk_panel() -> ui.Color { ui.Color.from_rgb(0x262626u32, 1.0) }      // popover, menu
+fn tk_hover() -> ui.Color { ui.Color.from_rgb(0x212121u32, 1.0) }      // on tk_sidebar
+fn tk_selected() -> ui.Color { ui.Color.from_rgb(0x2C2C2Cu32, 1.0) }   // on tk_sidebar
+fn tk_control_hover() -> ui.Color { ui.Color.from_rgb(0x2C2C2Cu32, 1.0) } // on tk_content
+fn tk_control_press() -> ui.Color { ui.Color.from_rgb(0x363636u32, 1.0) }
+fn tk_hairline() -> ui.Color { ui.Color.from_rgb(0x2A2A2Au32, 1.0) }
+fn tk_outline() -> ui.Color { ui.Color.from_rgb(0x3A3A3Au32, 1.0) }    // field and panel edge
+
+// Ink
+fn tk_ink() -> ui.Color { ui.Color.from_rgb(0xEDEDEDu32, 1.0) }        // titles
+fn tk_ink_body() -> ui.Color { ui.Color.from_rgb(0xD9D9D9u32, 1.0) }   // reading text
+fn tk_ink_2() -> ui.Color { ui.Color.from_rgb(0xA3A3A3u32, 1.0) }      // secondary
+fn tk_ink_3() -> ui.Color { ui.Color.from_rgb(0x8A8A8Au32, 1.0) }      // meta, icons at rest
+fn tk_link() -> ui.Color { ui.Color.from_rgb(0x8AB4F8u32, 1.0) }
+fn tk_warn() -> ui.Color { ui.Color.from_rgb(0xE0B15Cu32, 1.0) }
+
+// The one filled button
+fn tk_primary() -> ui.Color { ui.Color.from_rgb(0xEDEDEDu32, 1.0) }
+fn tk_primary_hover() -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, 1.0) }
+fn tk_primary_press() -> ui.Color { ui.Color.from_rgb(0xCFCFCFu32, 1.0) }
+fn tk_primary_ink() -> ui.Color { ui.Color.from_rgb(0x161616u32, 1.0) }
+
+// Type
+fn ty_meta() -> ui.Font { ui.Font { size_pt: 11.0, face: ui.FACE_REGULAR, explicit_face: true, tabular_digits: true } }
+fn ty_ui() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+fn ty_ui_med() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+fn ty_ui_semi() -> ui.Font { ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+fn ty_read() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR, explicit_face: true, line_height: 22.0 } }
+fn ty_read_semi() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 22.0 } }
+fn ty_heading() -> ui.Font { ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 22.0 } }
+fn ty_mono() -> ui.Font { ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_face: true, line_height: 18.0 } }
+
+// Shared metrics
+// While the window is not focused, macOS takes a press in the title bar (32 pt) as a window
+// drag and the click never arrives, so nothing clickable starts above TITLEBAR_H_PT. Both panes put their first
+// row of controls right below it, centered on y = 52.
+pub const TITLEBAR_H_PT: f32 = 36.0
+pub const CONTROL_ROW_H_PT: f32 = 32.0
+pub const HEADER_H_PT: f32 = 80.0       // title bar, control row and 12 pt below
+pub const SIDEBAR_W_PT: f32 = 296.0
+pub const READ_COL_PT: f32 = 720.0      // transcript column
+pub const RADIUS_ROW_PT: f32 = 6.0
+pub const RADIUS_CARD_PT: f32 = 10.0
+
+// ---------------------------------------------------------------------------
+// Provider mark: the vendor's own logo, never boxed
+// ---------------------------------------------------------------------------
+
+fn draw_provider_logo(logos: ProviderLogos, p: AgentProvider, mut v: ui.View<Msg>, key: str, size_pt: f32) {
+    if logos.get(p) is .Some(img_id) {
+        v.image_styled(key, ui.Size { w: size_pt, h: size_pt }, img_id, ui.StyleId.none())
+        v.describe_image(p.display_name())
+    } else {
+        v.spacer(key, .Fixed { pt: size_pt }, .Fixed { pt: size_pt })
+    }
+}
+
+// Borderless 28 pt toolbar icon button. `label` is what assistive tech reads.
+fn draw_icon_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, active: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: if active { .Some(tk_control_hover()) } else { .None }
+        hover_bg: .Some(tk_control_hover())
+        pressed_bg: .Some(tk_control_press())
+        radius: RADIUS_ROW_PT
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: 28.0 }
+        h: .Fixed { pt: 28.0 }
+        align: .Center
+        justify: .Center
+        style: st
+    }, |mut v| {
+        let ink = if active { tk_ink() } else { tk_ink_2() }
+        v.system_symbol("ic", symbol, 16.0, 14.0, 1u8, ui.IconTint.Color { color: ink })
+    })
+    v.on_click(move msg)
+    v.describe_label(label)
+}

@@ -1,0 +1,11 @@
+# Blood
+.blood/
+*.o
+*.obj
+
+# Build output
+/dist/
+/sessionfinder
+
+# macOS
+.DS_Store

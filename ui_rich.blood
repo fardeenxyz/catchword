@@ -1,0 +1,681 @@
+namespace sessionfinder
+
+// Inline markdown for the transcript: parse, wrap, paint.
+//
+// `text_box` draws one face per node, so a sentence that mixes prose, `code` and
+// links is laid out here and painted as flat runs on one group.
+// Parsing is conservative: a marker that might be ordinary text stays as typed.
+
+@derive(Copy, Eq, Show)
+enum RichFace { Body, Em, Strong, Code, Marker }
+
+// A styled byte range of `RichText.text`.
+@derive(Copy)
+struct RichSpan {
+    start: u64
+    end: u64
+    face: RichFace = .Body
+    link: bool = false
+}
+
+// One source line. `body > start` when it opens with a list number.
+@derive(Copy)
+struct RichLine {
+    start: u64
+    body: u64
+    end: u64
+    depth: u64 = 0u64
+    hangs: bool = false
+}
+
+// The text as read (markers and URLs removed) and how to draw it.
+struct RichText {
+    text: str = ""
+    spans: Vec<RichSpan> = []
+    lines: Vec<RichLine> = []
+    styled: bool = false
+}
+
+@derive(Copy)
+struct RichRun {
+    start: u64
+    end: u64
+    span: u64
+    x: f32
+    y: f32
+    w: f32
+    face: RichFace
+    link: bool
+}
+
+struct RichLaid {
+    runs: Vec<RichRun> = []
+    width: f32 = 0.0
+    // Top of the last line; the first line's top is 0.
+    last_y: f32 = 0.0
+}
+
+// How closely `rich_layout` places runs. `Rough` leaves up to 2 pt of slack beside code
+// and links and needs no per-run measuring. `Hug` also measures where each line ends.
+@derive(Copy, Eq)
+enum RichFit { Rough, Exact, Hug }
+
+// Fonts and inks for one kind of text.
+struct RichType {
+    body: ui.Font
+    em: ui.Font
+    strong: ui.Font
+    code: ui.Font
+    ink: ui.Color
+    code_ink: ui.Color
+    link_ink: ui.Color
+    marker_ink: ui.Color
+}
+
+const RICH_EXACT_MAX: u64 = 400u64     // runs measured per message
+const RICH_PITCH_PT: f32 = 22.0
+const RICH_LIST_INDENT_PT: f32 = 20.0
+const RICH_LIST_GAP_PT: f32 = 2.5      // matches the pitch of a run of bullets
+priv const RICH_NONE: u64 = std.u64.MAX
+priv const RICH_SPLIT_MIN: u64 = 24u64 // shorter paths move to the next line whole
+
+// SF Pro and SF Mono share these ratios (CoreText, macOS 15 to 27).
+priv const SF_ASCENT: f32 = 0.966797
+priv const SF_LINE: f32 = 1.177734
+priv const SF_CAP: f32 = 0.70459
+
+// ---------------------------------------------------------------------------
+// Parse
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RichMarks {
+    em_end: u64 = RICH_NONE
+    em_len: u64 = 0u64
+    em_face: RichFace = .Em
+    link_end: u64 = RICH_NONE
+    link_next: u64 = 0u64
+}
+
+@inline
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) }
+
+@inline
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+// A cheap scan so ordinary text never reaches the parser.
+fn rich_candidate(s: str) -> bool {
+    let b: [u8] = s
+    let line_start = true
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '`' || c == '*' || c == '_' || c == '[' { return true }
+        if line_start && c >= '0' && c <= '9' { return true }
+        line_start = c == '\n' || (line_start && is_blank(c))
+    }
+    false
+}
+
+priv fn run_len(b: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end && b[i] == b[at] { i += 1u64 }
+    i - at
+}
+
+// Start of the backtick run that closes one of length `n`, or RICH_NONE.
+priv fn code_close(b: [u8], from: u64, end: u64, n: u64) -> u64 {
+    let i = from
+    while i < end {
+        if b[i] == '`' {
+            let r = run_len(b, i, end)
+            if r == n { return if i > from { i } else { RICH_NONE } }
+            i += r
+        } else {
+            i += 1u64
+        }
+    }
+    RICH_NONE
+}
+
+// Past the code span or escape at `i`, or `i` itself when neither starts there.
+priv fn skip_literal(b: [u8], i: u64, end: u64) -> u64 {
+    if b[i] == '\\' && i + 1u64 < end { return i + 2u64 }
+    if b[i] != '`' { return i }
+    let n = run_len(b, i, end)
+    let c = code_close(b, i + n, end, n)
+    if c == RICH_NONE { i + n } else { c + n }
+}
+
+priv fn opens_after(b: [u8], i: u64, from: u64) -> bool {
+    if i == from { return true }
+    match b[i - 1u64] {
+        ' ' | '\t' | '(' | '[' | '{' | '"' | '\'' | '-' | ':' | ',' | ';' | '>' | '|' | '~' | '!' => true
+        p => p >= 0x80u8
+    }
+}
+
+priv fn opens_before(b: [u8], i: u64, end: u64) -> bool {
+    if i >= end { return false }
+    let c = b[i]
+    is_word(c) || c >= 0x80u8 || c == '"' || c == '\'' || c == '`' || c == '[' || c == '('
+        || c == '$' || c == '@' || c == '#'
+}
+
+// `*foo*.ts`, `*foo*/bar` and `_foo_bar` are names, not emphasis.
+priv fn closes_before(b: [u8], i: u64, end: u64) -> bool {
+    if i >= end { return true }
+    let c = b[i]
+    if is_word(c) || c == '/' || c == '_' || c == '*' || c == '(' { return false }
+    !(c == '.' && i + 1u64 < end && (is_word(b[i + 1u64]) || b[i + 1u64] == '*'))
+}
+
+priv fn em_close(b: [u8], from: u64, end: u64, mark: u8, n: u64) -> u64 {
+    let i = from
+    while i < end {
+        let next = skip_literal(b, i, end)
+        if next != i { i = next; continue }
+        if b[i] != mark { i += 1u64; continue }
+        let r = run_len(b, i, end)
+        if r == n && i > from && !is_blank(b[i - 1u64]) && closes_before(b, i + n, end) { return i }
+        // A second opener takes the closer that follows, so the first was plain text.
+        if opens_after(b, i, from) && opens_before(b, i + r, end) { return RICH_NONE }
+        i += r
+    }
+    RICH_NONE
+}
+
+// For `[label](target)` with `[` at `at`: the index of `]` and the index past `)`.
+priv fn link_at(b: [u8], at: u64, end: u64) -> (u64, u64) {
+    let none = (RICH_NONE, 0u64)
+    let i = at + 1u64
+    let depth: u64 = 0u64
+    while i < end {
+        let next = skip_literal(b, i, end)
+        if next != i { i = next; continue }
+        if b[i] == '[' { depth += 1u64 }
+        if b[i] == ']' {
+            if depth == 0u64 { break }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    if i >= end || i == at + 1u64 || i + 1u64 >= end || b[i + 1u64] != '(' { return none }
+    let close = i
+    let k = close + 2u64
+    let url = k
+    let parens: u64 = 0u64
+    let target = false
+    while k < end && !is_blank(b[k]) {
+        let c = b[k]
+        if c == '/' || c == '.' || c == '#' || c == ':' { target = true }
+        if c == '(' { parens += 1u64 }
+        if c == ')' {
+            if parens == 0u64 { break }
+            parens -= 1u64
+        }
+        k += 1u64
+    }
+    if !target || k == url || k >= end { return none }
+    if is_blank(b[k]) {
+        // An optional quoted title before the parenthesis.
+        while k < end && is_blank(b[k]) { k += 1u64 }
+        if k >= end || b[k] != '"' { return none }
+        k += 1u64
+        while k < end && b[k] != '"' { k += 1u64 }
+        k += 1u64
+        if k >= end || b[k] != ')' { return none }
+    }
+    (close, k + 1u64)
+}
+
+priv fn push_span(mut rt: RichText, piece: view str, face: RichFace, link: bool) {
+    if piece.len() == 0u64 { return }
+    let start = rt.text.len()
+    std.text.push(mut rt.text, piece)
+    if face != RichFace.Body || link { rt.styled = true }
+    rt.spans.push(RichSpan { start, end: rt.text.len(), face, link })
+}
+
+fn rich_parse(src: str) -> RichText {
+    let b: [u8] = src
+    let n = b.len()
+    let rt = RichText {}
+    let line: u64 = 0u64
+    while line <= n {
+        let eol = line
+        while eol < n && b[eol] != '\n' { eol += 1u64 }
+        let from = rt.text.len()
+        parse_line(src, line, eol, mut rt)
+        note_line(mut rt, from)
+        if eol < n { push_span(mut rt, "\n", .Body, false) }
+        line = eol + 1u64
+    }
+    rt
+}
+
+priv fn parse_line(src: str, from: u64, eol: u64, mut rt: RichText) {
+    let b: [u8] = src
+    let m = RichMarks {}
+    let i = from
+    let plain = from
+    while i < eol {
+        let c = b[i]
+        let face = if m.em_end == RICH_NONE { RichFace.Body } else { m.em_face }
+        let link = m.link_end != RICH_NONE
+        if i == m.em_end {
+            push_span(mut rt, src[plain..i], face, link)
+            i += m.em_len
+            plain = i
+            m.em_end = RICH_NONE
+            continue
+        }
+        if i == m.link_end {
+            push_span(mut rt, src[plain..i], face, link)
+            i = m.link_next
+            plain = i
+            m.link_end = RICH_NONE
+            continue
+        }
+        // Nothing opened here may outlive what is already open.
+        let end = std.num.min<u64>(eol, std.num.min<u64>(m.em_end, m.link_end))
+        if c == '\\' && i + 1u64 < end { i += 2u64; continue }
+        if c == '`' {
+            let r = run_len(b, i, end)
+            let close = code_close(b, i + r, end, r)
+            if close == RICH_NONE { i += r; continue }
+            push_span(mut rt, src[plain..i], face, link)
+            let s = i + r
+            let e = close
+            if e > s + 2u64 && b[s] == ' ' && b[e - 1u64] == ' ' { s += 1u64; e -= 1u64 }
+            push_span(mut rt, src[s..e], .Code, link)
+            i = close + r
+            plain = i
+            continue
+        }
+        if (c == '*' || c == '_') && m.em_end == RICH_NONE {
+            let r = run_len(b, i, end)
+            let known = r == 1u64 || (c == '*' && r <= 3u64)
+            if known && opens_after(b, i, from) && opens_before(b, i + r, end) {
+                let close = em_close(b, i + r, end, c, r)
+                if close != RICH_NONE {
+                    push_span(mut rt, src[plain..i], face, link)
+                    m.em_end = close
+                    m.em_len = r
+                    m.em_face = if r == 1u64 { RichFace.Em } else { RichFace.Strong }
+                    i += r
+                    plain = i
+                    continue
+                }
+            }
+            i += r
+            continue
+        }
+        if c == '[' && !link && opens_after(b, i, from) {
+            let (close, next) = link_at(b, i, end)
+            if close != RICH_NONE {
+                // `![alt](src)` reads as a link to the image.
+                let bang = i > plain && b[i - 1u64] == '!'
+                push_span(mut rt, src[plain..(if bang { i - 1u64 } else { i })], face, link)
+                m.link_end = close
+                m.link_next = next
+                i += 1u64
+                plain = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    push_span(mut rt, src[plain..eol], .Body, false)
+}
+
+// Records the line just appended and splits off a leading "1. " or "2) ".
+priv fn note_line(mut rt: RichText, start: u64) {
+    let end = rt.text.len()
+    let b: [u8] = rt.text
+    let s = start
+    while s < end && is_blank(b[s]) { s += 1u64 }
+    let spaces = s - start
+    let d = s
+    while d < end && b[d] >= '0' && b[d] <= '9' { d += 1u64 }
+    let numbered = d > s && d - s <= 3u64 && d + 2u64 < end && (b[d] == '.' || b[d] == ')') && b[d + 1u64] == ' '
+    let after = rt.lines.len() > 0u64 && rt.lines[rt.lines.len() - 1u64].hangs
+    if numbered {
+        let body = d + 1u64
+        while body < end && is_blank(b[body]) { body += 1u64 }
+        rt.styled = true
+        rt.lines.push(RichLine { start: s, body, end, depth: std.num.min<u64>((spaces + 1u64) / 3u64, 3u64), hangs: true })
+    } else if after && spaces >= 2u64 {
+        // An indented line under a numbered one continues it.
+        let depth = rt.lines[rt.lines.len() - 1u64].depth
+        rt.lines.push(RichLine { start: s, body: s, end, depth, hangs: true })
+    } else {
+        rt.lines.push(RichLine { start, body: start, end })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wrap
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Pen {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    left: f32 = 0.0
+    // Span holding the next byte; only moves forward.
+    span: u64 = 0u64
+    inked: bool = false
+}
+
+priv fn is_cjk(c: u32) -> bool {
+    (c >= 0x2E80u32 && c <= 0x9FFFu32) || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0xFF00u32 && c <= 0xFFEFu32) || (c >= 0x20000u32 && c <= 0x3FFFFu32)
+}
+
+// Closing marks that may not start a line.
+priv fn sticks_left(c: u32) -> bool {
+    match c {
+        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '\'' | '%' => true
+        0x3001u32 | 0x3002u32 | 0x3009u32 | 0x300Bu32 | 0x300Du32 | 0x300Fu32 | 0x3011u32 | 0x3015u32 | 0x30FCu32 => true
+        0xFF01u32 | 0xFF09u32 | 0xFF0Cu32 | 0xFF0Eu32 | 0xFF1Au32 | 0xFF1Bu32 | 0xFF1Fu32 | 0xFF3Du32 | 0xFF5Du32 => true
+        0x2019u32 | 0x201Du32 | 0x2026u32 | 0x200Du32 => true
+        _ => (c >= 0x300u32 && c <= 0x36Fu32) || (c >= 0xFE00u32 && c <= 0xFE0Fu32)
+    }
+}
+
+// Opening marks that may not end a line.
+priv fn sticks_right(c: u32) -> bool {
+    match c {
+        '(' | '[' | '{' | '"' | '\'' => true
+        0x3008u32 | 0x300Au32 | 0x300Cu32 | 0x300Eu32 | 0x3010u32 | 0x3014u32 | 0xFF08u32 | 0xFF3Bu32 | 0x2018u32 | 0x201Cu32 | 0x200Du32 => true
+        _ => false
+    }
+}
+
+// Whether a line may end between the character at `q` and the one at `nq`.
+priv fn breaks_at(text: str, p: u64, q: u64, nq: u64, code: bool) -> bool {
+    let b: [u8] = text
+    if b[q] < 0x80u8 && b[nq] < 0x80u8 {
+        return b[q] == '-' && !code && q > p && is_word(b[q - 1u64]) && std.text.is_ascii_alpha(b[nq])
+    }
+    let a: u32 = std.text.decode_char(text, q).c
+    let c: u32 = std.text.decode_char(text, nq).c
+    if sticks_left(c) || sticks_right(a) { return false }
+    is_cjk(a) || is_cjk(c) || a == 0x2014u32
+}
+
+// Path and query separators, for words too long to move whole.
+priv fn splits_after(b: [u8], p: u64, j: u64) -> bool {
+    match b[j] {
+        '/' => j > p && b[j - 1u64] != '/' && b[j + 1u64] != '/'
+        '?' | '&' | '=' | ',' | ';' => true
+        _ => false
+    }
+}
+
+priv fn word_end(rt: RichText, span: u64, p: u64, end: u64) -> u64 {
+    let b: [u8] = rt.text
+    let k = span
+    let q = p
+    while q < end {
+        let nq = std.num.min<u64>(end, q + char_step(rt.text, q))
+        if nq == end || is_blank(b[nq]) { return nq }
+        while rt.spans[k].end <= q { k += 1u64 }
+        if breaks_at(rt.text, p, q, nq, rt.spans[k].face == RichFace.Code) { return nq }
+        q = nq
+    }
+    end
+}
+
+priv fn range_w(rt: RichText, span: u64, from: u64, to: u64, measure: ([u8], RichFace) -> f32) -> f32 {
+    let b: [u8] = rt.text
+    let w: f32 = 0.0
+    let k = span
+    while k < rt.spans.len() && rt.spans[k].start < to {
+        let sp = rt.spans[k]
+        let s = std.num.max<u64>(from, sp.start)
+        let e = std.num.min<u64>(to, sp.end)
+        if s < e { w += measure(b[s..e], sp.face) }
+        k += 1u64
+    }
+    w
+}
+
+// How much of the word `p..q` fits in `room`. Prefers a separator; on an empty line
+// it falls back to the widest whole grapheme cluster, and always moves forward.
+priv fn split_word(rt: RichText, pen: Pen, p: u64, q: u64, room: f32, measure: ([u8], RichFace) -> f32) -> u64 {
+    let b: [u8] = rt.text
+    let best = p
+    let from = p
+    let used: f32 = 0.0
+    for j in p..(q - 1u64) {
+        if !splits_after(b, p, j) { continue }
+        used += range_w(rt, pen.span, from, j + 1u64, measure)
+        if used > room { break }
+        from = j + 1u64
+        best = from
+    }
+    if best > p || pen.inked { return best }
+    let j = p
+    used = 0.0
+    while j < q {
+        let nj = std.num.min<u64>(q, std.text.next_grapheme_bytes(b, j))
+        used += range_w(rt, pen.span, j, nj, measure)
+        if used > room && j > p { return j }
+        j = nj
+    }
+    q
+}
+
+priv fn place(rt: RichText, mut pen: Pen, from: u64, to: u64, mut out: RichLaid, measure: ([u8], RichFace) -> f32) {
+    let b: [u8] = rt.text
+    let k = pen.span
+    while k < rt.spans.len() && rt.spans[k].start < to {
+        let sp = rt.spans[k]
+        let s = std.num.max<u64>(from, sp.start)
+        let e = std.num.min<u64>(to, sp.end)
+        if s < e {
+            let w = measure(b[s..e], sp.face)
+            let n = out.runs.len()
+            if n > 0u64 && out.runs[n - 1u64].span == k && out.runs[n - 1u64].y == pen.y {
+                out.runs[n - 1u64].end = e
+                out.runs[n - 1u64].w = pen.x + w - out.runs[n - 1u64].x
+            } else {
+                out.runs.push(RichRun { start: s, end: e, span: k, x: pen.x, y: pen.y, w, face: sp.face, link: sp.link })
+            }
+            pen.x += w
+        }
+        k += 1u64
+    }
+    pen.inked = true
+    out.width = std.num.max<f32>(out.width, pen.x)
+}
+
+priv fn wrap_line(rt: RichText, from: u64, end: u64, max_w: f32, mut pen: Pen, mut out: RichLaid, measure: ([u8], RichFace) -> f32) {
+    let b: [u8] = rt.text
+    let gap: f32 = 0.0
+    let p = from
+    while p < end {
+        while pen.span < rt.spans.len() && rt.spans[pen.span].end <= p { pen.span += 1u64 }
+        let ws = p
+        while ws < end && is_blank(b[ws]) { ws += 1u64 }
+        if ws > p {
+            gap += range_w(rt, pen.span, p, ws, measure)
+            p = ws
+            continue
+        }
+        let q = word_end(rt, pen.span, p, end)
+        let w = range_w(rt, pen.span, p, q, measure)
+        let room = max_w - pen.x - gap + 0.05
+        let to = q
+        if w > room {
+            to = if q - p >= RICH_SPLIT_MIN || w > max_w - pen.left {
+                split_word(rt, pen, p, q, room, measure)
+            } else {
+                p
+            }
+        }
+        if to > p {
+            pen.x += gap
+            place(rt, mut pen, p, to, mut out, measure)
+            p = to
+        }
+        gap = 0.0
+        if to < q {
+            if pen.inked { pen.y += RICH_PITCH_PT }
+            pen.x = pen.left
+            pen.inked = false
+        }
+    }
+}
+
+fn rich_wrap(rt: RichText, max_w: f32, measure: ([u8], RichFace) -> f32) -> RichLaid {
+    let b: [u8] = rt.text
+    let out = RichLaid {}
+    // Numbers in one paragraph share a column, so "9." and "10." hang alike.
+    let hang = RICH_LIST_INDENT_PT
+    for ln in rt.lines {
+        if ln.body > ln.start {
+            hang = std.num.max<f32>(hang, std.f32.ceil(measure(b[ln.start..number_end(b, ln)], .Marker)) + 6.0)
+        }
+    }
+    let pen = Pen {}
+    for i in 0..rt.lines.len() {
+        let ln = rt.lines[i]
+        let numbered = ln.body > ln.start
+        if i > 0u64 { pen.y += RICH_PITCH_PT + (if numbered { RICH_LIST_GAP_PT } else { 0.0 }) }
+        let inset = ln.depth.to_f32() * hang
+        if numbered {
+            let e = number_end(b, ln)
+            let w = measure(b[ln.start..e], .Marker)
+            out.runs.push(RichRun { start: ln.start, end: e, span: RICH_NONE, x: inset, y: pen.y, w, face: .Marker, link: false })
+        }
+        pen.left = if ln.hangs { inset + hang } else { 0.0 }
+        pen.x = pen.left
+        pen.inked = false
+        wrap_line(rt, ln.body, ln.end, max_w, mut pen, mut out, measure)
+        out.last_y = pen.y
+    }
+    out
+}
+
+priv fn number_end(b: [u8], ln: RichLine) -> u64 {
+    let e = ln.body
+    while e > ln.start && is_blank(b[e - 1u64]) { e -= 1u64 }
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Paint
+// ---------------------------------------------------------------------------
+
+fn rich_type(body: ui.Font, ink: ui.Color) -> RichType {
+    let semi = ui.Font { face: ui.FACE_SEMIBOLD, ..body }
+    RichType {
+        body
+        // The kit has no italic face; medium weight carries the emphasis.
+        em: if body.face == ui.FACE_REGULAR { ui.Font { face: ui.FACE_MEDIUM, ..body } } else { semi }
+        strong: semi
+        code: ui.Font { face: ui.FACE_MONO, size_pt: body.size_pt - 1.0, ..body }
+        ink
+        code_ink: tk_ink()
+        link_ink: tk_link()
+        marker_ink: tk_ink_2()
+    }
+}
+
+fn RichType.font(ty: RichType, face: RichFace) -> ui.Font {
+    match face {
+        .Body | .Marker => ty.body
+        .Em => ty.em
+        .Strong => ty.strong
+        .Code => ty.code
+    }
+}
+
+priv fn RichType.run_ink(ty: RichType, r: RichRun) -> ui.Color {
+    if r.link { return ty.link_ink }
+    match r.face {
+        .Code => ty.code_ink
+        .Marker => ty.marker_ink
+        _ => ty.ink
+    }
+}
+
+// Wraps by summing single characters, then sets each run at its real width. Measuring
+// every word instead would overflow the view's 1024-entry text cache on a long message.
+fn rich_layout(mut v: ui.View<Msg>, rt: RichText, max_w: f32, ty: RichType, fit: RichFit) -> RichLaid {
+    let advance = v.measure_text("0", ty.code)
+    let laid = rich_wrap(rt, max_w, { t, face =>
+        if face == RichFace.Code { code_width(mut v, t, advance, ty.code) } else { sum_chars(mut v, t, ty.font(face)) }
+    })
+    // Before the host has answered, every character has the same width.
+    if fit == RichFit.Rough || laid.runs.len() > RICH_EXACT_MAX || v.measure_text("i", ty.body) == v.measure_text("m", ty.body) { return laid }
+    let n = laid.runs.len()
+    let shift: f32 = 0.0
+    laid.width = 0.0
+    for i in 0..n {
+        let r = laid.runs[i]
+        let last = i + 1u64 == n || laid.runs[i + 1u64].y != r.y
+        let w = r.w
+        if r.face != RichFace.Code && (fit == RichFit.Hug || !last) {
+            let piece: view str = rt.text[r.start..r.end]
+            w = v.measure_text(piece, ty.font(r.face))
+        }
+        laid.runs[i].x = r.x + shift
+        laid.runs[i].w = w
+        laid.width = std.num.max<f32>(laid.width, r.x + shift + w)
+        // A list number keeps its column; the text beside it does not move.
+        shift = if last || r.face == RichFace.Marker { 0.0 } else { shift + w - r.w }
+    }
+    laid
+}
+
+priv fn code_width(mut v: ui.View<Msg>, t: [u8], advance: f32, font: ui.Font) -> f32 {
+    if std.bytes.is_ascii(t) { t.len().to_f32() * advance } else { v.measure_bytes(t, font) }
+}
+
+fn sum_chars(mut v: ui.View<Msg>, t: [u8], font: ui.Font) -> f32 {
+    let w: f32 = 0.0
+    let i: u64 = 0u64
+    while i < t.len() {
+        let next = if t[i] < 0x80u8 && (i + 1u64 == t.len() || t[i + 1u64] < 0x80u8) {
+            i + 1u64
+        } else {
+            std.text.next_grapheme_bytes(t, i)
+        }
+        // Ideographs, kana and Hangul syllables each share one width, so measuring one
+        // stands for all and a page of them costs no cache entries.
+        let lead = if next - i == 3u64 { t[i] } else { 0u8 }
+        w += if lead < 0xE3u8 || lead > 0xEDu8 {
+            v.measure_bytes(t[i..next], font)
+        } else if lead == 0xE3u8 && t[i + 1u64] >= 0x81u8 && t[i + 1u64] <= 0x83u8 {
+            v.measure_text("あ", font)
+        } else {
+            v.measure_text(if lead >= 0xEAu8 { "가" } else { "国" }, font)
+        }
+        i = next
+    }
+    w
+}
+
+// Same height and baselines as a `text_box` of these lines in `ty.body`.
+fn draw_rich(mut v: ui.View<Msg>, key: str, rt: RichText, laid: RichLaid, max_w: f32, ty: RichType) {
+    let size = ty.body.size_pt
+    v.col(key, ui.Box { w: .Fixed { pt: max_w }, h: .Fixed { pt: laid.last_y + size * SF_LINE } }, { mut v =>
+        for r in laid.runs {
+            let font = ty.font(r.face)
+            // `trim_cap` centers capitals in the rect, so shifting by half the cap
+            // height puts every face on the body baseline.
+            let top = r.y + size * SF_ASCENT - (RICH_PITCH_PT + font.size_pt * SF_CAP) * 0.5
+            let piece: view str = rt.text[r.start..r.end]
+            let _ = v.paint_text(piece, ui.PaintText {
+                at: ui.Rect { x: r.x, y: top, w: r.w + 4.0, h: RICH_PITCH_PT }
+                color: ty.run_ink(r)
+                font
+                trim_cap: true
+            })
+        }
+    })
+    v.describe_label(rt.text)
+}

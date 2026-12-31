@@ -1,0 +1,272 @@
+namespace sessionfinder
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AgentProvider {
+    Claude
+    Codex
+    OpenCode
+    Factory
+    Pi
+    CommandCode
+    Grok
+}
+
+pub fn provider_all() -> [AgentProvider; 7] {
+    [
+        AgentProvider.Claude,
+        AgentProvider.Codex,
+        AgentProvider.OpenCode,
+        AgentProvider.Factory,
+        AgentProvider.Pi,
+        AgentProvider.CommandCode,
+        AgentProvider.Grok,
+    ]
+}
+
+pub fn AgentProvider.slot(p: AgentProvider) -> u64 {
+    match p {
+        AgentProvider.Claude => 0u64
+        AgentProvider.Codex => 1u64
+        AgentProvider.OpenCode => 2u64
+        AgentProvider.Factory => 3u64
+        AgentProvider.Pi => 4u64
+        AgentProvider.CommandCode => 5u64
+        AgentProvider.Grok => 6u64
+    }
+}
+
+pub fn AgentProvider.raw_value(p: AgentProvider) -> str {
+    match p {
+        AgentProvider.Claude => "claude"
+        AgentProvider.Codex => "codex"
+        AgentProvider.OpenCode => "opencode"
+        AgentProvider.Factory => "factory"
+        AgentProvider.Pi => "pi"
+        AgentProvider.CommandCode => "commandCode"
+        AgentProvider.Grok => "grok"
+    }
+}
+
+pub fn AgentProvider.display_name(p: AgentProvider) -> str {
+    match p {
+        AgentProvider.Claude => "Claude Code"
+        AgentProvider.Codex => "Codex"
+        AgentProvider.OpenCode => "OpenCode"
+        AgentProvider.Factory => "Factory Droid"
+        AgentProvider.Pi => "Pi"
+        AgentProvider.CommandCode => "Command Code"
+        AgentProvider.Grok => "Grok"
+    }
+}
+
+pub fn AgentProvider.short_name(p: AgentProvider) -> str {
+    match p {
+        AgentProvider.Claude => "Claude"
+        AgentProvider.Codex => "Codex"
+        AgentProvider.OpenCode => "OpenCode"
+        AgentProvider.Factory => "Droid"
+        AgentProvider.Pi => "Pi"
+        AgentProvider.CommandCode => "Cmd"
+        AgentProvider.Grok => "Grok"
+    }
+}
+
+pub fn AgentProvider.storage_hint(p: AgentProvider) -> str {
+    match p {
+        AgentProvider.Claude => "~/.claude/sessions and ~/.claude/projects"
+        AgentProvider.Codex => "~/.codex/state_5.sqlite"
+        AgentProvider.OpenCode => "~/.local/share/opencode/opencode.db and storage/session"
+        AgentProvider.Factory => "~/.factory/sessions"
+        AgentProvider.Pi => "~/.pi/agent/sessions"
+        AgentProvider.CommandCode => "~/.commandcode/projects"
+        AgentProvider.Grok => "~/.grok/sessions"
+    }
+}
+
+pub fn AgentProvider.from_raw(s: str) -> Option<AgentProvider> {
+    match s {
+        "claude" => .Some(AgentProvider.Claude)
+        "codex" => .Some(AgentProvider.Codex)
+        "opencode" => .Some(AgentProvider.OpenCode)
+        "factory" => .Some(AgentProvider.Factory)
+        "pi" => .Some(AgentProvider.Pi)
+        "commandCode" => .Some(AgentProvider.CommandCode)
+        "grok" => .Some(AgentProvider.Grok)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ResumeMode { Direct, Picker, Unavailable }
+
+pub fn ResumeMode.label(m: ResumeMode) -> str {
+    match m {
+        ResumeMode.Direct => "Direct resume"
+        ResumeMode.Picker => "Resume picker"
+        ResumeMode.Unavailable => "Not resumable"
+    }
+}
+
+pub fn ResumeMode.raw_value(m: ResumeMode) -> str {
+    match m {
+        ResumeMode.Direct => "direct"
+        ResumeMode.Picker => "picker"
+        ResumeMode.Unavailable => "unavailable"
+    }
+}
+
+pub fn ResumeMode.from_raw(s: str) -> ResumeMode {
+    match s {
+        "picker" => ResumeMode.Picker
+        "unavailable" => ResumeMode.Unavailable
+        _ => ResumeMode.Direct
+    }
+}
+
+pub fn make_session_id(provider: AgentProvider, session_id: str, source_path: str) -> str {
+    "${provider.raw_value()}|${session_id}|${source_path}"
+}
+
+@derive(Eq)
+pub struct AgentSession {
+    pub id: str
+    pub provider: AgentProvider
+    pub session_id: str
+    pub title: str
+    pub working_directory: Option<str> = .None
+    pub source_path: str
+    pub last_updated: Option<std.time.Timestamp> = .None
+    pub message_count: Option<i64> = .None
+    pub model: Option<str> = .None
+    pub detail: Option<str> = .None
+    pub resume_command: Option<str> = .None
+    pub resume_mode: ResumeMode = .Direct
+    pub source_mtime_ns: i64 = 0i64
+    pub source_size: u64 = 0u64
+}
+
+pub fn AgentSession.new(
+    provider: AgentProvider,
+    move session_id: str,
+    move title: str,
+    move source_path: str,
+) -> AgentSession {
+    AgentSession {
+        id: make_session_id(provider, session_id, source_path),
+        provider,
+        session_id,
+        title,
+        source_path,
+    }
+}
+
+// Precomputed per-session display & search strings so draw() and keystroke filtering
+// perform zero per-row allocations.
+pub struct SessionDisplay {
+    pub title_display: str
+    pub repo_name: str
+    pub short_dir: str
+    pub msg_label: str
+    pub time_label: str
+    pub haystack_lower: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FileStamp {
+    pub mtime_ns: i64 = 0i64
+    pub size: u64 = 0u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TranscriptRole { User, Assistant, Tool, System, Event }
+
+pub fn TranscriptRole.display_name(r: TranscriptRole) -> str {
+    match r {
+        TranscriptRole.User => "You"
+        TranscriptRole.Assistant => "Assistant"
+        TranscriptRole.Tool => "Tool"
+        TranscriptRole.System => "System"
+        TranscriptRole.Event => "Event"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TranscriptKind { Chat, ToolActivity }
+
+@derive(Eq)
+pub struct TranscriptMessage {
+    pub id: str
+    pub role: TranscriptRole
+    pub text: str
+    pub timestamp: Option<std.time.Timestamp> = .None
+    pub subtitle: Option<str> = .None
+    pub kind: TranscriptKind = .Chat
+    pub title: Option<str> = .None
+}
+
+// Pre-structured document blocks for fast, clean chat rendering (computed off UI thread).
+@derive(Eq)
+pub enum ChatBlock {
+    Paragraph { text: str }
+    Heading { level: u8, text: str }
+    Code { lang: str, text: str }
+    Bullet { text: str }
+}
+
+@derive(Eq)
+pub struct ToolEntry {
+    pub name: str
+    pub summary: str
+    pub detail: str
+    pub time_label: str
+}
+
+@derive(Eq)
+pub enum ChatItem {
+    Turn {
+        id: str
+        role: TranscriptRole
+        label: str
+        subtitle: Option<str>
+        time_label: str
+        blocks: Vec<ChatBlock>
+        est_height: f32
+    }
+    ToolGroup {
+        id: str
+        count: u64
+        names_preview: str
+        entries: Vec<ToolEntry>
+        est_height: f32
+    }
+    EventNote {
+        id: str
+        label: str
+        text: str
+        time_label: str
+        est_height: f32
+    }
+}
+
+@derive(Eq)
+pub struct TranscriptResult {
+    pub messages: Vec<TranscriptMessage>
+    pub note: Option<str> = .None
+    pub items: Vec<ChatItem> = Vec.new<ChatItem>()
+    pub truncated_large_file: bool = false
+    pub source_bytes: u64 = 0u64
+}
+
+pub fn TranscriptResult.empty(move note: Option<str>) -> TranscriptResult {
+    TranscriptResult {
+        messages: Vec.new<TranscriptMessage>(),
+        note,
+        items: Vec.new<ChatItem>(),
+    }
+}
+
+@derive(Eq)
+pub struct TranscriptSearchHit {
+    pub session_id: str
+    pub snippet: Option<str> = .None
+}

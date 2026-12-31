@@ -1,0 +1,591 @@
+namespace sessionfinder
+
+// UI-thread state and pure event-driven update loop.
+// Zero blocking disk/SQLite/process I/O happens here: all work runs on the
+// 4 dedicated background worker lanes and arrives over `events_ch` woken by
+// the non-blocking Unix wakeup socket (`Shell.fd`).
+
+priv const SIDEBAR_OVERSCAN_PT: f32 = 240.0
+priv const CHAT_OVERSCAN_PT: f32 = 360.0
+priv const TOAST_TICK_MS: u32 = 250u32
+
+// Menu entry indices for the header Actions popover (must match `actions_menu_entries`).
+pub const ACTION_IX_RESUME_WINDOW: u32 = 0u32
+pub const ACTION_IX_COPY_COMMAND: u32 = 1u32
+pub const ACTION_IX_REVEAL_SOURCE: u32 = 3u32
+pub const ACTION_IX_COPY_SESSION_ID: u32 = 4u32
+
+pub enum Msg {
+    WorkerEvents
+    WindowResized { w: f32, h: f32 }
+    ClockTick
+    ToastTick
+    Refresh
+    QueryChanged { value: str }
+    ClearQuery
+    SelectProvider { provider: Option<AgentProvider> }
+    SelectRow { row: u64 }
+    SelectPrev
+    SelectNext
+    SidebarWheel { dy: f32 }
+    ChatWheel { dy: f32 }
+    ToggleToolGroup { id: str, item_ix: u64 }
+    ToggleDrawer
+    CloseDrawer
+    ToggleActionsMenu
+    CloseActionsMenu
+    PickAction { ix: u32 }
+    ResumeTab
+    ResumeWindow
+    CopyCommand
+    CopySessionId
+    CopyText { text: str, label: str }
+    RevealSource
+    DismissToast { id: u64 }
+    Escape
+}
+
+pub fn empty_vlist(view_h: f32, over: f32) -> ui.VList {
+    ui.VList.from(1u64, 0u64, Vec.new<i64>(), Vec.new<bool>(), view_h, over)
+}
+
+pub struct AppState {
+    // Catalog & precomputed O(1) display/lookup caches
+    pub sessions: Vec<AgentSession> = Vec.new<AgentSession>()
+    pub displays: Vec<SessionDisplay> = Vec.new<SessionDisplay>()
+    pub id_map: Map<str, u64> = Map.new<str, u64>()
+    pub visible: Vec<u64> = Vec.new<u64>()
+    pub counts: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    pub provider_filter: Option<AgentProvider> = .None
+    // Query & full-text search
+    pub query: str = ""
+    pub search_seq: u64 = 0u64
+    pub search_loading: bool = false
+    pub search_hits: Vec<TranscriptSearchHit> = Vec.new<TranscriptSearchHit>()
+    pub snippets: Map<str, str> = Map.new<str, str>()
+    // Selection & structured transcript
+    pub selected_id: Option<str> = .None
+    pub selected_index: Option<u64> = .None
+    pub transcript: TranscriptResult = TranscriptResult.empty(.None)
+    pub transcript_seq: u64 = 0u64
+    pub transcript_loading: bool = false
+    pub expanded_tools: Set<str> = Set.new<str>()
+    // Virtualized list scroll models
+    pub sidebar_vlist: ui.VList = empty_vlist(680.0, SIDEBAR_OVERSCAN_PT)
+    pub chat_vlist: ui.VList = empty_vlist(760.0, CHAT_OVERSCAN_PT)
+    // Window geometry & GPU textures
+    pub win_w: f32 = 1440.0
+    pub win_h: f32 = 900.0
+    pub logos: ProviderLogos = ProviderLogos {}
+    // Overlays (Inspector Drawer hidden by default!)
+    pub drawer_open: bool = false
+    pub actions_menu: ui.kit.MenuState = ui.kit.MenuState.new()
+    pub toasts: ui.kit.ToastQueue = ui.kit.ToastQueue.new()
+    // Background worker status
+    pub scanning: bool = true
+    pub catalog_loaded: bool = false
+    pub scan_seq: u64 = 1u64
+    pub indexed_done: u64 = 0u64
+    pub indexed_total: u64 = 0u64
+    // Environment & wakeup fd
+    pub now_ns: i64 = 0i64
+    pub tz_offset_s: i64 = 0i64
+    pub ghostty_available: bool = false
+    pub wake_r_raw: i32 = -1i32
+}
+
+priv fn chat_viewport_h(win_h: f32) -> f32 {
+    let h = win_h - HEADER_H_PT - 1.0
+    if h < 200.0 { 200.0 } else { h }
+}
+
+// First guess at a row's height; layout measures the real one once the row is on screen.
+priv fn chat_item_est_height(item: ChatItem, expanded_tools: Set<str>) -> f32 {
+    match item {
+        ChatItem.Turn { role, est_height, .. } => {
+            // `est_height` allows 48 pt for a card frame that is no longer drawn.
+            let text = std.num.max<f32>(est_height - 48.0, 20.0) * 0.8
+            if role == TranscriptRole.User { text + 68.0 } else { text + 12.0 }
+        }
+        ChatItem.ToolGroup { id, entries, .. } => {
+            if expanded_tools.contains(id) { 48.0 + entries.len().to_f32() * 64.0 } else { 40.0 }
+        }
+        ChatItem.EventNote { .. } => 37.0
+    }
+}
+
+pub fn rebuild_sidebar_vlist(mut s: AppState, preserve_scroll: bool) {
+    let old_off = if preserve_scroll { s.sidebar_vlist.offset() } else { 0i64 }
+    let n = s.visible.len()
+    let cap = if n > 0u64 { n } else { 1u64 }
+    let hs = Vec.with_capacity<i64>(n)
+    let heads = Vec.with_capacity<bool>(n)
+    let searching = !std.text.trim(s.query).is_empty()
+    for i in 0..n {
+        hs.push(ui.engine.height_units(sidebar_row_height(s, i, searching)))
+        heads.push(false)
+    }
+    let vl = ui.VList.from(cap, 0u64, hs, heads, sidebar_list_height(s), SIDEBAR_OVERSCAN_PT)
+    if preserve_scroll && old_off > 0i64 {
+        let _ = vl.scroll_to(old_off)
+    }
+    s.sidebar_vlist = move vl
+}
+
+pub fn rebuild_chat_vlist(mut s: AppState) {
+    let n = s.transcript.items.len()
+    let cap = if n > 0u64 { n } else { 1u64 }
+    let hs = Vec.with_capacity<i64>(n)
+    let heads = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        let est = chat_item_est_height(s.transcript.items[i], s.expanded_tools)
+        let tail: f32 = if i + 1u64 == n { 48.0 } else { 0.0 }
+        hs.push(ui.engine.height_units(est + tail))
+        heads.push(false)
+    }
+    s.chat_vlist = ui.VList.from(cap, 0u64, hs, heads, chat_viewport_h(s.win_h), CHAT_OVERSCAN_PT)
+}
+
+priv fn scroll_sidebar_to_row(mut s: AppState, row: u64) {
+    if row >= s.sidebar_vlist.len() { return }
+    let row_top = s.sidebar_vlist.rows.top(row)
+    let row_h = s.sidebar_vlist.rows.height(row)
+    let row_bot = row_top.saturating_add(row_h)
+    let off = s.sidebar_vlist.offset()
+    let view = s.sidebar_vlist.view
+    if row_top < off {
+        let _ = s.sidebar_vlist.scroll_to(row_top)
+    } else if row_bot > off.saturating_add(view) {
+        let target = row_bot.saturating_sub(view)
+        let _ = s.sidebar_vlist.scroll_to(if target > 0i64 { target } else { 0i64 })
+    }
+}
+
+pub fn recompute_visible(mut s: AppState) {
+    s.visible = visible_session_indices_fast(
+        s.sessions.view_of(),
+        s.displays.view_of(),
+        s.id_map,
+        s.provider_filter,
+        s.query,
+        s.search_hits.view_of(),
+    )
+}
+
+pub fn bootstrap_state(mut s: AppState, move sessions: Vec<AgentSession>) {
+    s.sessions = move sessions
+    s.displays = build_session_displays(s.sessions.view_of(), s.now_ns, s.tz_offset_s)
+    s.id_map = build_session_id_map(s.sessions.view_of())
+    s.counts = provider_counts(s.sessions.view_of())
+    s.catalog_loaded = true
+    recompute_visible(mut s)
+    rebuild_sidebar_vlist(mut s, false)
+    if s.visible.len() > 0u64 {
+        let ix = s.visible[0u64]
+        s.selected_index = .Some(ix)
+        s.selected_id = .Some(s.sessions[ix].id.clone())
+    }
+}
+
+pub fn selected_resume_command(s: AppState) -> Option<str> {
+    match s.selected_index {
+        .Some(ix) if ix < s.sessions.len() => {
+            match s.sessions[ix].resume_command {
+                .Some(cmd) => .Some(cmd.clone()),
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn selected_source_path(s: AppState) -> Option<str> {
+    match s.selected_index {
+        .Some(ix) if ix < s.sessions.len() => .Some(s.sessions[ix].source_path.clone()),
+        _ => .None,
+    }
+}
+
+pub fn selected_session_id(s: AppState) -> Option<str> {
+    match s.selected_index {
+        .Some(ix) if ix < s.sessions.len() => .Some(s.sessions[ix].session_id.clone()),
+        _ => .None,
+    }
+}
+
+priv fn selected_visible_row(s: AppState) -> Option<u64> {
+    let .Some(six) = s.selected_index else { return .None }
+    for i in 0..s.visible.len() {
+        if s.visible[i] == six { return .Some(i) }
+    }
+    .None
+}
+
+priv fn request_transcript_for_selected(
+    mut s: AppState,
+    tr_sink: std.sync.Sink<TranscriptCmd>,
+) {
+    let .Some(ix) = s.selected_index else { return }
+    if ix >= s.sessions.len() { return }
+    s.transcript_seq += 1u64
+    s.transcript_loading = true
+    s.transcript = TranscriptResult.empty(.None)
+    s.expanded_tools.clear()
+    rebuild_chat_vlist(mut s)
+    let _ = tr_sink.try_send(TranscriptCmd.Load {
+        seq: s.transcript_seq,
+        session: s.sessions[ix].clone(),
+        tz_offset_s: s.tz_offset_s,
+    })
+}
+
+priv fn select_row(
+    mut s: AppState,
+    row: u64,
+    tr_sink: std.sync.Sink<TranscriptCmd>,
+) {
+    if row >= s.visible.len() { return }
+    let ix = s.visible[row]
+    if ix >= s.sessions.len() { return }
+    s.actions_menu.close()
+    if s.selected_index == .Some(ix) && (s.transcript_loading || s.transcript_seq > 0u64) {
+        scroll_sidebar_to_row(mut s, row)
+        return
+    }
+    s.selected_index = .Some(ix)
+    s.selected_id = .Some(s.sessions[ix].id.clone())
+    scroll_sidebar_to_row(mut s, row)
+    request_transcript_for_selected(mut s, tr_sink)
+}
+
+priv fn handle_catalog_loaded(
+    mut s: AppState,
+    move sessions: Vec<AgentSession>,
+    from_cache: bool,
+    scan_seq: u64,
+    tr_sink: std.sync.Sink<TranscriptCmd>,
+) {
+    let had_catalog = s.catalog_loaded
+    let prev_id: Option<str> = match s.selected_id {
+        .Some(id) => .Some(id.clone()),
+        .None => .None,
+    }
+    let prev_mtime: i64 = match s.selected_index {
+        .Some(ix) if ix < s.sessions.len() => s.sessions[ix].source_mtime_ns,
+        _ => 0i64,
+    }
+    let prev_size: u64 = match s.selected_index {
+        .Some(ix) if ix < s.sessions.len() => s.sessions[ix].source_size,
+        _ => 0u64,
+    }
+
+    s.sessions = move sessions
+    s.displays = build_session_displays(s.sessions.view_of(), s.now_ns, s.tz_offset_s)
+    s.id_map = build_session_id_map(s.sessions.view_of())
+    s.counts = provider_counts(s.sessions.view_of())
+    s.catalog_loaded = true
+    if !from_cache && scan_seq >= s.scan_seq {
+        s.scanning = false
+    }
+
+    // Remap selection in O(1) via id_map.
+    let need_reload = false
+    s.selected_index = .None
+    if prev_id is .Some(id) {
+        if s.id_map.lookup(id) is .Some(ix) && ix < s.sessions.len() {
+            s.selected_index = .Some(ix)
+            if s.sessions[ix].source_mtime_ns != prev_mtime || s.sessions[ix].source_size != prev_size {
+                need_reload = true
+            }
+        } else {
+            s.selected_id = .None
+            s.transcript = TranscriptResult.empty(.None)
+            s.transcript_loading = false
+            rebuild_chat_vlist(mut s)
+        }
+    }
+
+    recompute_visible(mut s)
+    rebuild_sidebar_vlist(mut s, had_catalog)
+
+    if s.selected_index is .None && s.visible.len() > 0u64 {
+        select_row(mut s, 0u64, tr_sink)
+    } else if s.selected_index is .Some(_) {
+        if need_reload || (s.transcript_seq == 0u64 && !s.transcript_loading) {
+            request_transcript_for_selected(mut s, tr_sink)
+        }
+    }
+}
+
+priv fn dispatch_action(
+    move cmd: ActionCmd,
+    action_sink: std.sync.Sink<ActionCmd>,
+) {
+    let _ = action_sink.try_send(move cmd)
+}
+
+priv fn drain_worker_events(
+    mut s: AppState,
+    tr_sink: std.sync.Sink<TranscriptCmd>,
+    events_ch: std.sync.Channel<WorkerEvent>,
+) needs { std.os.Libc } {
+    drain_wake(s.wake_r_raw)
+    let batch = Vec.with_capacity<WorkerEvent>(32u64)
+    let count = events_ch.drain(mut batch)
+    if count == 0u64 { return }
+    for ev in move batch {
+        match move ev {
+            WorkerEvent.CatalogLoaded { sessions, from_cache, scan_seq } => {
+                handle_catalog_loaded(mut s, move sessions, from_cache, scan_seq, tr_sink)
+            }
+            WorkerEvent.ScanState { scanning } => {
+                s.scanning = scanning
+            }
+            WorkerEvent.IndexProgress { done, total } => {
+                s.indexed_done = done
+                s.indexed_total = total
+            }
+            WorkerEvent.TranscriptLoaded { seq, session_id, result } => {
+                if seq == s.transcript_seq {
+                    let matches_selected = match s.selected_id {
+                        .Some(cur_id) => cur_id == session_id,
+                        .None => false,
+                    }
+                    if matches_selected {
+                        s.transcript = move result
+                        s.transcript_loading = false
+                        s.expanded_tools.clear()
+                        rebuild_chat_vlist(mut s)
+                    }
+                }
+            }
+            WorkerEvent.SearchResults { seq, hits } => {
+                if seq == s.search_seq {
+                    s.search_loading = false
+                    s.search_hits = move hits
+                    s.snippets = snippet_map(s.search_hits.view_of())
+                    recompute_visible(mut s)
+                    rebuild_sidebar_vlist(mut s, false)
+                }
+            }
+            WorkerEvent.ActionDone { ok, err } => {
+                if err is .Some(msg) {
+                    let _ = s.toasts.push(ui.kit.ToastTone.Error, "Action failed", move msg, 4500u32, true)
+                } else if ok is .Some(msg) {
+                    let _ = s.toasts.push(ui.kit.ToastTone.Success, move msg, "", 3000u32, true)
+                }
+            }
+        }
+    }
+}
+
+pub fn on(
+    mut s: AppState,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+    scan_sink: std.sync.Sink<ScanCmd>,
+    tr_sink: std.sync.Sink<TranscriptCmd>,
+    search_sink: std.sync.Sink<SearchCmd>,
+    action_sink: std.sync.Sink<ActionCmd>,
+    events_ch: std.sync.Channel<WorkerEvent>,
+) needs { std.sys.Clock, std.os.Libc } {
+    match move msg {
+        Msg.WorkerEvents => {
+            drain_worker_events(mut s, tr_sink, events_ch)
+        }
+        Msg.WindowResized { w, h } => {
+            let changed_h = s.win_h != h
+            s.win_w = w
+            s.win_h = h
+            if changed_h {
+                s.sidebar_vlist.view = ui.engine.height_units(sidebar_list_height(s))
+                let _ = s.sidebar_vlist.scroll_to(s.sidebar_vlist.offset())
+                s.chat_vlist.view = ui.engine.height_units(chat_viewport_h(h))
+                let _ = s.chat_vlist.scroll_to(s.chat_vlist.offset())
+            }
+        }
+        Msg.ClockTick => {
+            s.now_ns = std.time.wall_ns()
+            refresh_display_times(s.sessions.view_of(), mut s.displays, s.now_ns, s.tz_offset_s)
+        }
+        Msg.ToastTick => {
+            let _ = s.toasts.tick(TOAST_TICK_MS)
+        }
+        Msg.Refresh => {
+            if !s.scanning {
+                s.scan_seq += 1u64
+                s.scanning = true
+                let _ = scan_sink.try_send(ScanCmd.Refresh { seq: s.scan_seq })
+            }
+        }
+        Msg.QueryChanged { value } => {
+            s.query = move value
+            s.search_seq += 1u64
+            s.search_hits = Vec.new<TranscriptSearchHit>()
+            s.snippets = Map.new<str, str>()
+            s.actions_menu.close()
+            let searching = !std.text.trim(s.query).is_empty()
+            s.search_loading = searching
+            recompute_visible(mut s)
+            rebuild_sidebar_vlist(mut s, false)
+            let _ = search_sink.try_send(SearchCmd.Query {
+                seq: s.search_seq,
+                query: s.query.clone(),
+            })
+        }
+        Msg.ClearQuery => {
+            if !s.query.is_empty() {
+                s.query = ""
+                s.search_seq += 1u64
+                s.search_loading = false
+                s.search_hits = Vec.new<TranscriptSearchHit>()
+                s.snippets = Map.new<str, str>()
+                recompute_visible(mut s)
+                rebuild_sidebar_vlist(mut s, false)
+                let _ = search_sink.try_send(SearchCmd.Query {
+                    seq: s.search_seq,
+                    query: "",
+                })
+            }
+        }
+        Msg.SelectProvider { provider } => {
+            // Clicking the active provider pill again toggles back to All.
+            s.provider_filter = match (s.provider_filter, provider) {
+                (.Some(cur), .Some(next)) if cur == next => .None,
+                (_, next) => next,
+            }
+            s.actions_menu.close()
+            recompute_visible(mut s)
+            rebuild_sidebar_vlist(mut s, false)
+            if s.selected_index is .None && s.visible.len() > 0u64 {
+                select_row(mut s, 0u64, tr_sink)
+            }
+        }
+        Msg.SelectRow { row } => {
+            select_row(mut s, row, tr_sink)
+        }
+        Msg.SelectPrev => {
+            if s.visible.len() == 0u64 { return }
+            let next_row: u64 = match selected_visible_row(s) {
+                .Some(r) if r > 0u64 => r - 1u64,
+                .Some(_) => 0u64,
+                .None => 0u64,
+            }
+            select_row(mut s, next_row, tr_sink)
+        }
+        Msg.SelectNext => {
+            let n = s.visible.len()
+            if n == 0u64 { return }
+            let next_row: u64 = match selected_visible_row(s) {
+                .Some(r) if r + 1u64 < n => r + 1u64,
+                .Some(r) => r,
+                .None => 0u64,
+            }
+            select_row(mut s, next_row, tr_sink)
+        }
+        Msg.SidebarWheel { dy } => {
+            let _ = s.sidebar_vlist.scroll_by(dy)
+        }
+        Msg.ChatWheel { dy } => {
+            let _ = s.chat_vlist.scroll_by(dy)
+        }
+        Msg.ToggleToolGroup { id, item_ix } => {
+            if s.expanded_tools.contains(id) {
+                let _ = s.expanded_tools.remove(id)
+            } else {
+                let _ = s.expanded_tools.insert(id.clone())
+            }
+            if item_ix < s.transcript.items.len() && item_ix < s.chat_vlist.len() {
+                let new_est = chat_item_est_height(s.transcript.items[item_ix], s.expanded_tools)
+                let _ = s.chat_vlist.resize(item_ix, new_est)
+            }
+        }
+        Msg.ToggleDrawer => {
+            s.actions_menu.close()
+            s.drawer_open = !s.drawer_open
+        }
+        Msg.CloseDrawer => {
+            s.drawer_open = false
+        }
+        Msg.ToggleActionsMenu => {
+            s.actions_menu.set_open(!s.actions_menu.open)
+        }
+        Msg.CloseActionsMenu => {
+            s.actions_menu.close()
+        }
+        Msg.PickAction { ix } => {
+            s.actions_menu.close()
+            if ix == ACTION_IX_RESUME_WINDOW {
+                if selected_resume_command(s) is .Some(cmd) {
+                    dispatch_action(ActionCmd.ResumeWindow { command: move cmd }, action_sink)
+                }
+            } else if ix == ACTION_IX_COPY_COMMAND {
+                if selected_resume_command(s) is .Some(cmd) {
+                    dispatch_action(ActionCmd.CopyText { text: move cmd, label: "resume command" }, action_sink)
+                }
+            } else if ix == ACTION_IX_REVEAL_SOURCE {
+                if selected_source_path(s) is .Some(path) {
+                    dispatch_action(ActionCmd.RevealSource { path: move path }, action_sink)
+                }
+            } else if ix == ACTION_IX_COPY_SESSION_ID {
+                if selected_session_id(s) is .Some(sid) {
+                    dispatch_action(ActionCmd.CopyText { text: move sid, label: "session ID" }, action_sink)
+                }
+            }
+        }
+        Msg.ResumeTab => {
+            s.actions_menu.close()
+            if selected_resume_command(s) is .Some(cmd) {
+                dispatch_action(ActionCmd.ResumeTab { command: move cmd }, action_sink)
+            }
+        }
+        Msg.ResumeWindow => {
+            s.actions_menu.close()
+            if selected_resume_command(s) is .Some(cmd) {
+                dispatch_action(ActionCmd.ResumeWindow { command: move cmd }, action_sink)
+            }
+        }
+        Msg.CopyCommand => {
+            s.actions_menu.close()
+            if selected_resume_command(s) is .Some(cmd) {
+                dispatch_action(ActionCmd.CopyText { text: move cmd, label: "resume command" }, action_sink)
+            }
+        }
+        Msg.CopySessionId => {
+            if selected_session_id(s) is .Some(sid) {
+                dispatch_action(ActionCmd.CopyText { text: move sid, label: "session ID" }, action_sink)
+            }
+        }
+        Msg.CopyText { text, label } => {
+            dispatch_action(ActionCmd.CopyText { text: move text, label: move label }, action_sink)
+        }
+        Msg.RevealSource => {
+            s.actions_menu.close()
+            if selected_source_path(s) is .Some(path) {
+                dispatch_action(ActionCmd.RevealSource { path: move path }, action_sink)
+            }
+        }
+        Msg.DismissToast { id } => {
+            let _ = s.toasts.dismiss(id)
+        }
+        Msg.Escape => {
+            if s.actions_menu.open {
+                s.actions_menu.close()
+            } else if s.drawer_open {
+                s.drawer_open = false
+            } else if !s.query.is_empty() {
+                s.query = ""
+                s.search_seq += 1u64
+                s.search_loading = false
+                s.search_hits = Vec.new<TranscriptSearchHit>()
+                s.snippets = Map.new<str, str>()
+                recompute_visible(mut s)
+                rebuild_sidebar_vlist(mut s, false)
+                let _ = search_sink.try_send(SearchCmd.Query {
+                    seq: s.search_seq,
+                    query: "",
+                })
+            }
+        }
+    }
+}

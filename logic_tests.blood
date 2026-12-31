@@ -1,0 +1,160 @@
+namespace sessionfinder
+
+test "provider metadata round trips" {
+    let all = provider_all()
+    assert all.len() == 7u64
+    for i in 0..all.len() {
+        let p = all[i]
+        let raw = p.raw_value()
+        assert AgentProvider.from_raw(raw) is .Some(_)
+        assert !p.display_name().is_empty()
+        assert !p.storage_hint().is_empty()
+    }
+    assert (AgentProvider.from_raw("nope") is .None)
+    assert (AgentProvider.from_raw("amp") is .None)
+    assert ResumeMode.from_raw("direct") == ResumeMode.Direct
+    assert ResumeMode.from_raw("picker") == ResumeMode.Picker
+    assert ResumeMode.from_raw("unavailable") == ResumeMode.Unavailable
+    assert make_session_id(AgentProvider.Claude, "abc", "/tmp/a.jsonl") == "claude|abc|/tmp/a.jsonl"
+}
+
+test "provider filter slots and counts" {
+    assert provider_filter_slot(.None) == 0u64
+    assert provider_filter_slot(.Some(AgentProvider.Claude)) == 1u64
+    assert provider_filter_slot(.Some(AgentProvider.Grok)) == 7u64
+    assert (provider_filter_from_slot(0u64) is .None)
+    assert provider_filter_from_slot(1u64) == .Some(AgentProvider.Claude)
+    assert provider_filter_from_slot(7u64) == .Some(AgentProvider.Grok)
+    assert (provider_filter_from_slot(8u64) is .None)
+
+    let s1 = AgentSession.new(AgentProvider.Claude, "a1", "Fix Ghostty launcher", "/tmp/a.jsonl")
+    let s2 = AgentSession.new(AgentProvider.Codex, "b2", "Database tuning", "/tmp/b.jsonl")
+    let s3 = AgentSession.new(AgentProvider.Codex, "c3", "Another thread", "/tmp/c.jsonl")
+    let sessions = Vec.new<AgentSession>()
+    sessions.push(s1.clone())
+    sessions.push(s2.clone())
+    sessions.push(s3.clone())
+    let counts = provider_counts(sessions)
+    assert counts[0] == 1u64
+    assert counts[1] == 2u64
+    assert count_for_provider(sessions, AgentProvider.Codex) == 2u64
+    assert count_for_provider(sessions, AgentProvider.Grok) == 0u64
+}
+
+test "query tokens and metadata search" {
+    let tokens = query_tokens("  Ghostty   Resume ")
+    assert tokens.len() == 2u64
+    assert tokens[0] == "ghostty"
+    assert tokens[1] == "resume"
+    assert query_tokens("   ").len() == 0u64
+
+    let s1 = AgentSession.new(AgentProvider.Claude, "a1", "Fix Ghostty launcher", "/tmp/a.jsonl")
+    s1.working_directory = .Some("/Users/dev/project")
+    s1.model = .Some("claude-opus")
+    let s2 = AgentSession.new(AgentProvider.Codex, "b2", "Database tuning", "/tmp/b.jsonl")
+    s2.working_directory = .Some("/Users/dev/other")
+    let sessions = Vec.new<AgentSession>()
+    sessions.push(s1.clone())
+    sessions.push(s2.clone())
+
+    let all = visible_session_indices(sessions, .None, "", [])
+    assert all.len() == 2u64
+    assert all[0] == 0u64
+    assert all[1] == 1u64
+
+    let codex_only = visible_session_indices(sessions, .Some(AgentProvider.Codex), "", [])
+    assert codex_only.len() == 1u64
+    assert codex_only[0] == 1u64
+
+    let ghostty = visible_session_indices(sessions, .None, "ghostty project", [])
+    assert ghostty.len() == 1u64
+    assert ghostty[0] == 0u64
+
+    let by_model = visible_session_indices(sessions, .None, "opus", [])
+    assert by_model.len() == 1u64
+    assert by_model[0] == 0u64
+
+    let hits = Vec.new<TranscriptSearchHit>()
+    hits.push(TranscriptSearchHit { session_id: s2.id.clone(), snippet: .Some("...tuning...") })
+    let transcript_hit = visible_session_indices(sessions, .None, "tuning transcriptonly", hits)
+    assert transcript_hit.len() == 1u64
+    assert transcript_hit[0] == 1u64
+
+    let filtered_out = visible_session_indices(sessions, .Some(AgentProvider.Claude), "transcriptonly", hits)
+    assert filtered_out.len() == 0u64
+}
+
+test "snippet map and labels" {
+    let h1 = TranscriptSearchHit { session_id: "a", snippet: .Some("first") }
+    let h2 = TranscriptSearchHit { session_id: "b", snippet: .Some("second") }
+    let h3 = TranscriptSearchHit { session_id: "c", snippet: .None }
+    let hits = Vec.new<TranscriptSearchHit>()
+    hits.push(h1)
+    hits.push(h2)
+    hits.push(h3)
+    let map = snippet_map(hits)
+    assert map.get_view("a") is .Some(v) && v.to_owned() == "first"
+    assert map.get_view("b") is .Some(v) && v.to_owned() == "second"
+    assert map.get_view("c") is .None
+
+    assert status_text(1280u64, true, 0u64, 0u64).starts_with("Scanning")
+    assert status_text(10u64, false, 4u64, 10u64).contains("4/10")
+    assert status_text(1u64, false, 0u64, 0u64) == "1 session"
+    assert status_text(2u64, false, 0u64, 0u64) == "2 sessions"
+
+    let s = AgentSession.new(AgentProvider.Claude, "a1", "Title", "/tmp/a.jsonl")
+    assert command_preview(s.clone()) == "(no resume command available for this session)"
+    s.resume_command = .Some("claude --resume a1")
+    assert command_preview(s.clone()) == "claude --resume a1"
+}
+
+test "text, path, and shell helpers" {
+    assert clean_title("  <system-reminder>hidden</system-reminder>  Fix   launch  ") is .Some(x) && x == "Fix launch"
+    assert clean_title("   ") is .None
+    let long = ""
+    for i in 0..130u64 { long.push("a") }
+    let cleaned = clean_title(long) ?? ""
+    assert char_count(cleaned) == 120u64
+    assert cleaned.ends_with("...")
+
+    let big = ""
+    for i in 0..9000u64 { big.push("b") }
+    let cut = clean_text(big) ?? ""
+    assert cut.ends_with("\n\n...")
+    assert char_count(cut) == 8005u64
+
+    assert char_count("héllo 😀") == 7u64
+    assert char_boundary_at("héllo", 2u64) == 3u64
+    assert collapse_ws("  a \n\t b  ") == "a b"
+    assert shell_escape("a'b") == "'a'\\''b'"
+    assert make_command("/bin/echo", ["hello world"], .Some("/tmp")) == "cd '/tmp' && '/bin/echo' 'hello world'"
+    assert path_join("/a/b", "c") == "/a/b/c"
+    assert path_join("/a/b", "/abs") == "/abs"
+    assert parent_dir("/a/b/c") == "/a/b"
+    assert parent_dir("/") == "/"
+    assert file_name("/a/b/c.jsonl") == "c.jsonl"
+    assert file_stem("c.jsonl") == "c"
+    assert path_extension("/a/b/c.jsonl") == "jsonl"
+    assert percent_decode("%2FUsers%2Fdev%20x") == "/Users/dev x"
+    assert file_url_to_path("file:///Users/dev/My%20File") == .Some("/Users/dev/My File")
+    assert (file_url_to_path("https://example.com") is .None)
+}
+
+test "timestamp and JSON helpers" {
+    let t = parse_timestamp("2026-12-31T15:43:14Z")
+    assert t is .Some(_)
+    let ts = match t { .Some(v) => v, .None => std.time.Timestamp { ns: 0i64 } }
+    assert timestamp_unix_seconds(ts) > 1_798_000_000.0
+    assert timestamp_from_numeric(1_798_731_254_000.0) is .Some(_)
+
+    let parsed = json_parse_text("{\"title\":\"Hello\",\"count\":7,\"flag\":true,\"items\":[1,2]}") ?? std.json.Value.Null
+    assert json_str(parsed, "title") == .Some("Hello")
+    assert json_int(parsed, "count") == .Some(7i64)
+    assert json_bool(parsed, "flag") == .Some(true)
+    let items = match parsed.get_view("items") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    assert json_array_len(items) == 2u64
+    match json_array_at(items, 0u64) {
+        .Some(first) => assert value_as_i64(first) == .Some(1i64)
+        .None => assert false
+    }
+}

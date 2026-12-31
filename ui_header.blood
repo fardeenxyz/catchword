@@ -1,0 +1,581 @@
+namespace sessionfinder
+
+// Detail pane chrome: the header, session info, the actions menu,
+// the empty pane and toasts.
+
+priv const BAR_INSET_L_PT: f32 = 20.0
+priv const BAR_INSET_R_PT: f32 = 16.0
+priv const CONTROL_PT: f32 = 28.0
+priv const CONTROL_GAP_PT: f32 = 8.0
+
+// Popovers hang 4 pt under their button, right edges flush with it.
+priv const POPOVER_TOP_PT: f32 = TITLEBAR_H_PT + (CONTROL_ROW_H_PT + CONTROL_PT) * 0.5 + 4.0
+priv const MORE_RIGHT_PT: f32 = BAR_INSET_R_PT
+priv const INFO_RIGHT_PT: f32 = BAR_INSET_R_PT + CONTROL_PT + CONTROL_GAP_PT
+priv const EDGE_INSET_PT: f32 = 16.0
+
+priv const MENU_W_PT: f32 = 232.0
+// Wide enough for a UUID on one mono line.
+priv const INFO_W_PT: f32 = 396.0
+priv const INFO_PAD_L_PT: f32 = 16.0
+priv const INFO_PAD_R_PT: f32 = 8.0
+priv const INFO_LABEL_W_PT: f32 = 64.0
+priv const INFO_LABEL_GAP_PT: f32 = 12.0
+priv const INFO_VALUE_W_PT: f32 = INFO_W_PT - INFO_PAD_L_PT - INFO_LABEL_W_PT - INFO_LABEL_GAP_PT - CONTROL_PT - INFO_PAD_R_PT
+priv const TOAST_TEXT_W_PT: f32 = 320.0
+
+// ---------------------------------------------------------------------------
+// Header
+// ---------------------------------------------------------------------------
+
+priv fn draw_bar_hairline(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(tk_hairline()) })
+    v.rect("hdr-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+priv fn session_can_resume(state: AppState, s: AgentSession) -> bool {
+    s.resume_command is .Some(_) && state.ghostty_available
+}
+
+priv fn draw_resume_button(mut v: ui.View<Msg>, enabled: bool, why_not: str) {
+    let st = v.style(if enabled {
+        ui.Style {
+            bg: .Some(tk_primary())
+            hover_bg: .Some(tk_primary_hover())
+            pressed_bg: .Some(tk_primary_press())
+            radius: RADIUS_ROW_PT
+            pad: ui.Insets.xy(12.0, 0.0)
+        }
+    } else {
+        ui.Style { bg: .Some(tk_raised()), radius: RADIUS_ROW_PT, pad: ui.Insets.xy(12.0, 0.0), opacity: 0.6 }
+    })
+    let label_st = v.style(ui.Style {
+        font: ty_ui_med()
+        color: .Some(if enabled { tk_primary_ink() } else { tk_ink_3() })
+    })
+    v.row("btn-resume", ui.Box {
+        w: .Hug
+        h: .Fixed { pt: CONTROL_PT }
+        align: .Center
+        justify: .Center
+        style: st
+    }, |mut v| {
+        v.text("res-lbl", "Resume", label_st)
+    })
+    if enabled {
+        v.on_click(Msg.ResumeTab)
+    } else {
+        v.describe(ui.DISABLED, why_not)
+    }
+}
+
+fn draw_detail_header(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
+    let s = state.sessions[sess_ix]
+    let title_st = v.style(ui.Style { font: ty_ui_semi(), color: .Some(tk_ink()) })
+    let meta_st = v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()) })
+    let folder = if sess_ix < state.displays.len() { state.displays[sess_ix].repo_name } else { "" }
+    let model = match s.model {
+        .Some(m) => m,
+        .None => "",
+    }
+
+    v.row("detail-header", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: HEADER_H_PT }
+        gap: 12.0
+        align: .Center
+        pad: ui.Insets { left: BAR_INSET_L_PT, top: TITLEBAR_H_PT, right: BAR_INSET_R_PT, bottom: HEADER_H_PT - TITLEBAR_H_PT - CONTROL_ROW_H_PT }
+    }, |mut v| {
+        draw_provider_logo(state.logos, s.provider, mut v, "hdr-logo", 20.0)
+
+        v.col("hdr-meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text_box("hdr-title", collapse_ws(s.title), .Fill, .Fixed { pt: 16.0 }, title_st)
+            if !folder.is_empty() || !model.is_empty() {
+                v.row("hdr-sub", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, gap: 12.0 }, |mut v| {
+                    if !folder.is_empty() {
+                        v.text_box("folder", folder, .Hug, .Fixed { pt: 14.0 }, meta_st)
+                    }
+                    if !model.is_empty() {
+                        v.text_box("model", model, .Fill, .Fixed { pt: 14.0 }, meta_st)
+                    }
+                })
+            }
+        })
+
+        v.row("hdr-actions", ui.Box { w: .Hug, h: .Hug, gap: CONTROL_GAP_PT, align: .Center }, |mut v| {
+            draw_resume_button(mut v, session_can_resume(state, s), resume_note(state, s))
+            draw_icon_button(mut v, "btn-info", "info.circle", "Session info", state.drawer_open, Msg.ToggleDrawer)
+            draw_icon_button(mut v, "btn-more", "ellipsis", "More actions", state.actions_menu.open, Msg.ToggleActionsMenu)
+        })
+    })
+    draw_bar_hairline(mut v)
+}
+
+// ---------------------------------------------------------------------------
+// Nothing selected
+// ---------------------------------------------------------------------------
+
+fn draw_empty_detail(state: AppState, mut v: ui.View<Msg>) {
+    v.spacer("detail-header", .Fill, .Fixed { pt: HEADER_H_PT })
+    draw_bar_hairline(mut v)
+
+    // With no sessions there is nothing to select; the sidebar says whether it is still looking.
+    let text_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+    v.row("empty-detail", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }, |mut v| {
+        if !state.sessions.is_empty() { v.text("msg", "Select a session to read it.", text_st) }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Popover shell shared by session info and the actions menu
+// ---------------------------------------------------------------------------
+
+// `ui.kit.popover` always dims the window and brings its own colors, so this is the
+// same structure from primitives: a clear click-catcher under one flat panel.
+@inline
+priv fn draw_popover(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    right_pt: f32,
+    width_pt: f32,
+    pad: ui.Insets,
+    move on_close: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let catcher_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(tk_panel())
+        border_w: 1.0
+        border: .Some(tk_outline())
+        radius: RADIUS_CARD_PT
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.32
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: layer_st }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, on_close.clone())
+        // The full-window layer holds back the root's shortcuts, so repeat the session ones.
+        v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods { cmd: true }, Msg.ToggleDrawer)
+        v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.ResumeTab)
+        v.key(ui.KeyIn.Enter, ui.Mods { cmd: true, shift: true }, Msg.ResumeWindow)
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, Msg.CopyCommand)
+        v.rect("catcher", ui.Box { w: .Fill, h: .Fill, style: catcher_st })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("frame", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .End
+            pad: ui.Insets { left: 0.0, top: POPOVER_TOP_PT, right: right_pt, bottom: 0.0 }
+        }, |mut v| {
+            v.col("panel", ui.Box { w: .Fixed { pt: width_pt }, h: .Hug, pad, style: panel_st }, |mut v| {
+                v.describe_label(label)
+                body(mut v)
+            })
+        })
+    })
+}
+
+// Icon button for controls that sit on `tk_panel`, where the toolbar hover fill
+// would not show.
+priv fn draw_panel_icon_button(mut v: ui.View<Msg>, key: str, symbol: str, pt: f32, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(tk_control_press())
+        pressed_bg: .Some(tk_outline())
+        radius: RADIUS_ROW_PT
+    })
+    v.row(key, ui.Box {
+        w: .Fixed { pt: CONTROL_PT }
+        h: .Fixed { pt: CONTROL_PT }
+        align: .Center
+        justify: .Center
+        style: st
+    }, |mut v| {
+        v.system_symbol("ic", symbol, 16.0, pt, 1u8, ui.IconTint.Color { color: tk_ink_2() })
+    })
+    v.on_click(move msg)
+    v.describe_label(label)
+}
+
+// ---------------------------------------------------------------------------
+// Line breaking
+// ---------------------------------------------------------------------------
+
+// Splits `s[lo..hi]` after every `sep`, or into characters when `sep` is 0, and stacks
+// the pieces so the first one is popped first.
+priv fn push_pieces(s: str, lo: u64, hi: u64, sep: u8, level: u8, mut stack: Vec<(u64, u64, u8)>) {
+    let cuts = Vec.new<u64>()
+    let i = lo
+    while i < hi {
+        let next = i + char_step(s, i)
+        if sep == 0u8 || s.byte(i) == sep || next >= hi { cuts.push(next) }
+        i = next
+    }
+    let k = cuts.len()
+    while k > 0u64 {
+        k -= 1u64
+        stack.push((if k == 0u64 { lo } else { cuts[k - 1u64] }, cuts[k], level))
+    }
+}
+
+// Breaks `s` with explicit newlines so every line fits `max_w`: at spaces, then after
+// slashes, then after hyphens, then anywhere. The text engine measures breaks at spaces
+// only but draws them after slashes and hyphens too, which clips paths and IDs.
+priv fn wrap_lines(s: str, max_w: f32, width_of: |str| -> f32) -> str {
+    let out = ""
+    let line = ""
+    let stack = Vec.new<(u64, u64, u8)>()
+    if !s.is_empty() { stack.push((0u64, s.len(), 0u8)) }
+    while stack.len() > 0u64 {
+        let (lo, hi, level) = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        let piece = s[lo..hi]
+        let joined = "${line}${piece}"
+        if width_of(std.text.trim_end(joined)) <= max_w {
+            line = joined
+            continue
+        }
+        // A path after a short word ("cd ") starts on that line instead of leaving it alone.
+        let keeps_whole = level >= 2u8 || !piece.contains("/") || width_of(line) >= max_w * 0.4
+        if level >= 4u8 || (keeps_whole && width_of(std.text.trim_end(piece)) <= max_w) {
+            if !line.is_empty() {
+                out.push(std.text.trim_end(line))
+                out.push("\n")
+            }
+            line = piece.clone()
+            continue
+        }
+        let sep: u8 = match level {
+            0u8 => 32u8
+            1u8 => 47u8
+            2u8 => 45u8
+            _ => 0u8
+        }
+        push_pieces(s, lo, hi, sep, level + 1u8, mut stack)
+    }
+    out.push(std.text.trim_end(line))
+    out
+}
+
+priv fn wrap_text(mut v: ui.View<Msg>, s: str, max_w: f32, font: ui.Font) -> str {
+    wrap_lines(s, max_w, |t| v.measure_text(t, font))
+}
+
+// ---------------------------------------------------------------------------
+// Session info
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct InfoStyles {
+    row: ui.StyleId
+    label: ui.StyleId
+    value: ui.StyleId
+    mono: ui.StyleId
+}
+
+// "/Users/me/x" as "~/x".
+priv fn home_tilde(p: str) -> str {
+    if !p.starts_with("/Users/") || p.starts_with("/Users/Shared/") { return p.clone() }
+    let rest = p[7u64..]
+    let slash: Option<u64> = try {
+        Option<u64>.Some(std.text.find_from(rest, "/", 0u64)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    match slash {
+        .Some(ix) => "~${rest[ix..]}",
+        .None => "~",
+    }
+}
+
+// Long store paths keep their root and file name. What drops out is the store's own
+// nesting, usually the working folder spelled again.
+priv fn file_path_display(p: str) -> str {
+    let full = home_tilde(p)
+    if full.len() <= 64u64 { return full }
+    let parts = path_components(full)
+    let n = parts.len()
+    if n < 5u64 { return full }
+    let lead = if full.starts_with("/") { "/" } else { "" }
+    "${lead}${parts[0u64]}/${parts[1u64]}/${parts[2u64]}/…/${parts[n - 1u64]}"
+}
+
+priv fn format_updated(ts: std.time.Timestamp, offset_s: i64) -> str {
+    let dt = std.time.at_offset(ts, offset_s)
+    "${std.time.month_short(dt.date.month)} ${dt.date.day.to_u64()}, ${dt.date.year} at ${format_time_short_at(ts, offset_s)}"
+}
+
+// What Resume does when it is not simply "continue this session".
+priv fn resume_note(state: AppState, s: AgentSession) -> str {
+    if s.resume_mode is .Unavailable || s.resume_command is .None {
+        return "This session can't be resumed."
+    }
+    if !state.ghostty_available {
+        return "To resume sessions, install Ghostty in /Applications."
+    }
+    if s.resume_mode is .Picker {
+        return "Resume opens the session list in ${s.provider.display_name()}, where you pick this session."
+    }
+    ""
+}
+
+// One label/value line. `action` sits in the shared right-hand column.
+@inline
+priv fn draw_info_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    st: InfoStyles,
+    label: str,
+    value: str,
+    mono: bool,
+    action: |mut ui.View<Msg>| -> (),
+) {
+    let font = if mono { ty_mono() } else { ty_ui() }
+    let lines = wrap_text(mut v, value, INFO_VALUE_W_PT, font)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, min_h: CONTROL_PT }, |mut v| {
+        v.row("cells", ui.Box { w: .Fill, h: .Hug, gap: INFO_LABEL_GAP_PT, align: .Baseline, style: st.row }, |mut v| {
+            v.text_box("label", label, .Fixed { pt: INFO_LABEL_W_PT }, .Hug, st.label)
+            v.text_box("value", lines, .Fill, .Hug, if mono { st.mono } else { st.value })
+        })
+        v.col("action", ui.Box { w: .Fixed { pt: CONTROL_PT }, h: .Hug }, |mut v| { action(mut v) })
+    })
+}
+
+priv fn draw_info_rows(state: AppState, mut v: ui.View<Msg>, s: AgentSession) {
+    let st = InfoStyles {
+        row: v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+        label: v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+        value: v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink()) })
+        mono: v.style(ui.Style { font: ty_mono(), color: .Some(tk_ink()) })
+    }
+    draw_info_row(mut v, "tool", st, "Tool", s.provider.display_name(), false, |mut _v| {})
+    if s.model is .Some(m) && !m.is_empty() {
+        draw_info_row(mut v, "model", st, "Model", m, false, |mut _v| {})
+    }
+    if s.message_count is .Some(n) && n > 0i64 {
+        draw_info_row(mut v, "messages", st, "Messages", "${n}", false, |mut _v| {})
+    }
+    if s.last_updated is .Some(ts) {
+        draw_info_row(mut v, "updated", st, "Updated", format_updated(ts, state.tz_offset_s), false, |mut _v| {})
+    }
+    if s.working_directory is .Some(dir) && !dir.is_empty() {
+        draw_info_row(mut v, "folder", st, "Folder", home_tilde(dir), false, |mut _v| {})
+    }
+    if !s.source_path.is_empty() {
+        draw_info_row(mut v, "file", st, "File", file_path_display(s.source_path), false, |mut v| {
+            draw_panel_icon_button(mut v, "reveal", "folder", 13.0, "Reveal file in Finder", Msg.RevealSource)
+        })
+    }
+    if s.source_size > 0u64 {
+        draw_info_row(mut v, "size", st, "Size", format_bytes_short(s.source_size), false, |mut _v| {})
+    }
+    if !s.session_id.is_empty() {
+        draw_info_row(mut v, "session-id", st, "Session ID", s.session_id, true, |mut v| {
+            draw_panel_icon_button(mut v, "copy", "doc.on.doc", 13.0, "Copy session ID", Msg.CopySessionId)
+        })
+    }
+    if s.resume_command is .Some(cmd) {
+        draw_info_row(mut v, "command", st, "Command", cmd, true, |mut v| {
+            draw_panel_icon_button(mut v, "copy", "doc.on.doc", 13.0, "Copy resume command", Msg.CopyCommand)
+        })
+    }
+    let note = resume_note(state, s)
+    if !note.is_empty() {
+        let note_st = v.style(ui.Style {
+            font: ty_ui()
+            color: .Some(tk_ink_2())
+            pad: ui.Insets { left: 0.0, top: 6.0, right: 8.0, bottom: 6.0 }
+        })
+        let note_w = INFO_W_PT - INFO_PAD_L_PT - INFO_PAD_R_PT - 8.0
+        v.text_box("note", wrap_text(mut v, note, note_w, ty_ui()), .Fill, .Hug, note_st)
+    }
+}
+
+priv fn draw_session_info(state: AppState, mut v: ui.View<Msg>, s: AgentSession) {
+    let pad = ui.Insets { left: INFO_PAD_L_PT, top: 8.0, right: INFO_PAD_R_PT, bottom: 8.0 }
+    draw_popover(mut v, "info-popover", "Session info", INFO_RIGHT_PT, INFO_W_PT, pad, Msg.CloseDrawer, |mut v| {
+        let max_h = state.win_h - POPOVER_TOP_PT - EDGE_INSET_PT - 16.0
+        v.scroll("rows", ui.Box { w: .Fill, h: .Hug, max_h }, |mut v| {
+            draw_info_rows(state, mut v, s)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Actions menu
+// ---------------------------------------------------------------------------
+
+// Order must match the ACTION_IX_* constants in app_state.blood.
+priv fn build_actions_menu_entries(s: AgentSession, ghostty_ok: bool) -> Vec<ui.kit.MenuEntry> {
+    let has_resume = s.resume_command is .Some(_)
+    let entries = Vec.with_capacity<ui.kit.MenuEntry>(5u64)
+    entries.push(ui.kit.MenuEntry.Action {
+        id: "resume-window"
+        label: "Resume in new window"
+        shortcut: "⇧⌘↩"
+        disabled: !has_resume || !ghostty_ok
+    })
+    entries.push(ui.kit.MenuEntry.Action {
+        id: "copy-command"
+        label: "Copy resume command"
+        shortcut: "⇧⌘C"
+        disabled: !has_resume
+    })
+    entries.push(ui.kit.MenuEntry.Separator)
+    entries.push(ui.kit.MenuEntry.Action {
+        id: "reveal-source"
+        label: "Reveal file in Finder"
+        disabled: s.source_path.is_empty()
+    })
+    entries.push(ui.kit.MenuEntry.Action {
+        id: "copy-session-id"
+        label: "Copy session ID"
+        disabled: s.session_id.is_empty()
+    })
+    entries
+}
+
+priv fn draw_actions_menu(state: AppState, mut v: ui.View<Msg>, s: AgentSession) {
+    let entries = build_actions_menu_entries(s, state.ghostty_available)
+    // 6 pt rows inside a 4 pt inset nest in the panel's 10 pt corner.
+    draw_popover(mut v, "actions-menu", "More actions", MORE_RIGHT_PT, MENU_W_PT, ui.Insets.all(4.0), Msg.CloseActionsMenu, |mut v| {
+        let row_pad = ui.Insets.xy(8.0, 0.0)
+        let row_st = v.style(ui.Style {
+            hover_bg: .Some(tk_control_press())
+            pressed_bg: .Some(tk_outline())
+            radius: RADIUS_ROW_PT
+            pad: row_pad
+        })
+        let row_hl_st = v.style(ui.Style {
+            bg: .Some(tk_control_press())
+            pressed_bg: .Some(tk_outline())
+            radius: RADIUS_ROW_PT
+            pad: row_pad
+        })
+        let row_off_st = v.style(ui.Style { pad: row_pad, opacity: 0.5 })
+        let label_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink()) })
+        let label_off_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+        let keys_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+        let sep_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
+        let line_st = v.style(ui.Style { bg: .Some(tk_outline()) })
+
+        for i in 0..entries.len() {
+            match entries[i] {
+                ui.kit.MenuEntry.Action { id: _, label, shortcut, disabled, destructive: _ } => {
+                    let highlighted = !disabled && (state.actions_menu.highlighted is .Some(h) && h.to_u64() == i)
+                    v.row_ix(i, ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: CONTROL_PT }
+                        gap: 12.0
+                        align: .Center
+                        style: if disabled { row_off_st } else if highlighted { row_hl_st } else { row_st }
+                    }, |mut v| {
+                        v.text_box("label", label, .Fill, .Hug, if disabled { label_off_st } else { label_st })
+                        if !shortcut.is_empty() {
+                            v.text("keys", shortcut, keys_st)
+                        }
+                    })
+                    if disabled {
+                        v.describe(ui.DISABLED, shortcut)
+                    } else {
+                        v.on_click(Msg.PickAction { ix: i.to_u32() })
+                        v.describe(if highlighted { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, shortcut)
+                    }
+                    v.describe_label(label)
+                }
+                _ => {
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, style: sep_st }, |mut v| {
+                        v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                    })
+                }
+            }
+        }
+    })
+}
+
+// At most one popover shows. The menu wins if both flags are ever set.
+fn draw_header_overlays(state: AppState, mut v: ui.View<Msg>) {
+    let .Some(ix) = state.selected_index else { return }
+    if ix >= state.sessions.len() { return }
+    if state.actions_menu.open {
+        draw_actions_menu(state, mut v, state.sessions[ix])
+    } else if state.drawer_open {
+        draw_session_info(state, mut v, state.sessions[ix])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toasts, bottom right
+// ---------------------------------------------------------------------------
+
+fn draw_toasts(state: AppState, mut v: ui.View<Msg>) {
+    if state.toasts.is_empty() { return }
+    let items = state.toasts.items()
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(EDGE_INSET_PT) })
+    let card_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(tk_panel())
+        border_w: 1.0
+        border: .Some(tk_outline())
+        radius: RADIUS_CARD_PT
+        pad: ui.Insets { left: 12.0, top: 4.0, right: 4.0, bottom: 4.0 }
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.32
+    })
+    let text_pad_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+    let icon_pad_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+    let title_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink()) })
+    let detail_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_2()) })
+
+    v.col("toast-layer", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: .End, align: .End, style: layer_st }, |mut v| {
+        for i in 0..items.len() {
+            let id = items[i].id
+            let failed = items[i].tone is .Error | .Warning
+            let title = wrap_text(mut v, collapse_ws(items[i].title), TOAST_TEXT_W_PT, ty_ui())
+            let detail = wrap_text(mut v, collapse_ws(items[i].detail), TOAST_TEXT_W_PT, ty_ui())
+            v.row_ix(id, ui.Box { w: .Hug, h: .Hug, gap: 8.0, style: card_st }, |mut v| {
+                v.describe_live_polite()
+                if failed {
+                    v.col("mark", ui.Box { w: .Hug, h: .Hug, style: icon_pad_st }, |mut v| {
+                        v.system_symbol("ic", "exclamationmark.triangle", 16.0, 13.0, 1u8, ui.IconTint.Color { color: tk_warn() })
+                    })
+                }
+                v.col("text", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: text_pad_st }, |mut v| {
+                    v.text("title", title, title_st)
+                    if !detail.is_empty() {
+                        v.text("detail", detail, detail_st)
+                    }
+                })
+                if items[i].dismissible {
+                    draw_panel_icon_button(mut v, "dismiss", "xmark", 11.0, "Dismiss", Msg.DismissToast { id })
+                }
+            })
+        }
+    })
+}
+
+test "wrap_lines breaks at spaces, then slashes, then hyphens, and loses nothing" {
+    // One unit per byte keeps the arithmetic readable.
+    assert wrap_lines("", 10.0, |t| t.len().to_f32()) == ""
+    assert wrap_lines("short", 10.0, |t| t.len().to_f32()) == "short"
+    assert wrap_lines("Check that it is in /Applications.", 20.0, |t| t.len().to_f32()) == "Check that it is in\n/Applications."
+    assert wrap_lines("cd '/a/bb/ccc' && run", 10.0, |t| t.len().to_f32()) == "cd '/a/bb/\nccc' &&\nrun"
+    assert wrap_lines("7f3c-41aa-4d0e-9b1e", 10.0, |t| t.len().to_f32()) == "7f3c-41aa-\n4d0e-9b1e"
+    assert wrap_lines("abcdefghijkl", 5.0, |t| t.len().to_f32()) == "abcde\nfghij\nkl"
+}
+
+test "info paths show the home folder as ~ and keep both ends of long store paths" {
+    assert home_tilde("/Users/dev/Developer/atlas-web") == "~/Developer/atlas-web"
+    assert home_tilde("/Users/dev") == "~"
+    assert home_tilde("/Users/Shared/x") == "/Users/Shared/x"
+    assert home_tilde("/tmp/x") == "/tmp/x"
+    assert file_path_display("/Users/dev/.pi/agent/a.jsonl") == "~/.pi/agent/a.jsonl"
+    assert file_path_display("/Users/dev/.claude/projects/-Users-dev-Developer-atlas-web/7f3c2-41aa-4d0e-9b1e-2c6d0a5142.jsonl")
+        == "~/.claude/projects/…/7f3c2-41aa-4d0e-9b1e-2c6d0a5142.jsonl"
+}

@@ -1,0 +1,1081 @@
+namespace sessionfinder
+
+// ---------------------------------------------------------------------------
+// Unicode / text helpers (optimized single-pass & byte-slice hot paths)
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn char_step(s: str, i: u64) -> u64 {
+    let bytes: [u8] = s
+    let b = bytes[i]
+    if b < 0x80u8 { 1u64 }
+    else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 1u64 }
+}
+
+@inline
+fn byte_char_step(bytes: [u8], i: u64) -> u64 {
+    let b = bytes[i]
+    if b < 0x80u8 { 1u64 }
+    else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 1u64 }
+}
+
+pub fn char_count(s: str) -> u64 {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let step = byte_char_step(bytes, i)
+        i = if i + step > len { len } else { i + step }
+        count += 1
+    }
+    count
+}
+
+pub fn char_boundary_at(s: str, want: u64) -> u64 {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= len || count >= want { break }
+        let step = byte_char_step(bytes, i)
+        if i + step > len { i = len; break }
+        i += step
+        count += 1
+    }
+    i
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    // Fast path: check if any ASCII uppercase byte exists at all.
+    let first_upper: u64 = len
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            first_upper = i
+            break
+        }
+        i += 1
+    }
+    if first_upper == len {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    if first_upper > 0u64 {
+        out.push_bytes(bytes[0..first_upper])
+    }
+    let j = first_upper
+    loop {
+        if j >= len { break }
+        let b = bytes[j]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        j += 1
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+@inline
+pub fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    if len == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(if len < 256u64 { len } else { 256u64 })
+    let i: u64 = 0
+    loop {
+        while i < len && is_space_byte(bytes[i]) { i += 1 }
+        if i >= len { break }
+        if !out.is_empty() { out.push_byte(32u8) }
+        let start = i
+        while i < len && !is_space_byte(bytes[i]) { i += 1 }
+        out.push_bytes(bytes[start..i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn collapse_newlines(s: str) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    if len == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        if bytes[i] == 10u8 {
+            let start = i
+            while i < len && bytes[i] == 10u8 { i += 1 }
+            let run = i - start
+            if run >= 2u64 {
+                out.push_byte(10u8)
+                out.push_byte(10u8)
+            } else {
+                out.push_byte(10u8)
+            }
+        } else {
+            let start = i
+            while i < len && bytes[i] != 10u8 { i += 1 }
+            out.push_bytes(bytes[start..i])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Removes a paired XML block `<tag>...</tag>` cleanly; zero-alloc fast path if absent.
+pub fn strip_xml_block(s: str, open_tag: str, close_tag: str) -> str {
+    let first_opt: Option<u64> = try {
+        Option<u64>.Some(s.find(open_tag)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    let first = match first_opt {
+        .Some(v) => v,
+        .None => return s.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    let pos: u64 = 0
+    let open = first
+    loop {
+        let close_opt: Option<u64> = try {
+            Option<u64>.Some(s.find_from(close_tag, open + open_tag.len())?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        let close = match close_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        if open > pos {
+            out.push_bytes(bytes[pos..open])
+            out.push_byte(32u8)
+        }
+        pos = close + close_tag.len()
+        let next_opt: Option<u64> = try {
+            Option<u64>.Some(s.find_from(open_tag, pos)?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        open = match next_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+    }
+    if pos < bytes.len() {
+        out.push_bytes(bytes[pos..bytes.len()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Unwraps `<tag>INNER</tag>` returning INNER if present.
+pub fn unwrap_xml_tag(s: str, open_tag: str, close_tag: str) -> str {
+    let open_opt: Option<u64> = try {
+        Option<u64>.Some(s.find(open_tag)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    let open = match open_opt {
+        .Some(v) => v,
+        .None => return s.clone(),
+    }
+    let inner_start = open + open_tag.len()
+    let close_opt: Option<u64> = try {
+        Option<u64>.Some(s.find_from(close_tag, inner_start)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    match close_opt {
+        .Some(close) if close >= inner_start => s[inner_start..close].clone(),
+        _ => s[inner_start..].clone(),
+    }
+}
+
+pub fn strip_system_reminders(s: str) -> str {
+    // Ultra-fast bailout: if '<' is not present at all, no XML tags exist.
+    let has_lt: bool = try {
+        let _ = s.find("<")?
+        true
+    } catch {
+        std.NotFound {} => false
+    }
+    if !has_lt { return s.clone() }
+    let cur = strip_xml_block(s, "<system-reminder>", "</system-reminder>")
+    cur = strip_xml_block(cur, "<t3_code_instructions>", "</t3_code_instructions>")
+    cur = strip_xml_block(cur, "<environment_context>", "</environment_context>")
+    cur = strip_xml_block(cur, "<permissions instructions>", "</permissions instructions>")
+    cur = strip_xml_block(cur, "<AGENTS_MD>", "</AGENTS_MD>")
+    cur = strip_xml_block(cur, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>")
+    cur = strip_xml_block(cur, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>")
+    cur = strip_xml_block(cur, "<runtime_info>", "</runtime_info>")
+    // If wrapped in <user_request> or <USER_REQUEST>, extract the clean human request.
+    if cur.contains("<user_request>") {
+        let inner = unwrap_xml_tag(cur, "<user_request>", "</user_request>")
+        let trimmed = std.text.trim(inner)
+        if !trimmed.is_empty() { cur = trimmed }
+    } else if cur.contains("<USER_REQUEST>") {
+        let inner = unwrap_xml_tag(cur, "<USER_REQUEST>", "</USER_REQUEST>")
+        let trimmed = std.text.trim(inner)
+        if !trimmed.is_empty() { cur = trimmed }
+    }
+    // Strip any stray Context handoff prefix blocks if followed by "User message:\n".
+    if cur.starts_with("Context handoff (") {
+        let um_opt: Option<u64> = try {
+            Option<u64>.Some(cur.find("\nUser message:\n")?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        if um_opt is .Some(ix) {
+            let tail = std.text.trim(cur[ix + 15u64..])
+            if !tail.is_empty() { cur = tail }
+        }
+    }
+    cur
+}
+
+// Single-pass early-terminating title cleaner (capped at 120 chars).
+pub fn clean_title(s: str) -> Option<str> {
+    let stripped = strip_system_reminders(s)
+    let bytes: [u8] = stripped
+    let len = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(140u64)
+    let chars: u64 = 0
+    let i: u64 = 0
+    let need_space = false
+    let truncated = false
+    loop {
+        while i < len && is_space_byte(bytes[i]) { i += 1 }
+        if i >= len { break }
+        if !out.is_empty() { need_space = true }
+        while i < len && !is_space_byte(bytes[i]) {
+            if chars >= 120u64 {
+                truncated = true
+                break
+            }
+            if need_space {
+                out.push_byte(32u8)
+                chars += 1
+                need_space = false
+                if chars >= 120u64 {
+                    truncated = true
+                    break
+                }
+            }
+            let step = byte_char_step(bytes, i)
+            let end = if i + step > len { len } else { i + step }
+            out.push_bytes(bytes[i..end])
+            chars += 1
+            i = end
+        }
+        if truncated { break }
+    }
+    if out.is_empty() { return .None }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if truncated {
+        let b = char_boundary_at(text, 117u64)
+        let res = std.bytes.Bytes.with_capacity(b + 3u64)
+        let tb: [u8] = text
+        res.push_bytes(tb[0..b])
+        res.push_str("...")
+        return .Some(std.text.from_utf8_lossy(res.view_of()))
+    }
+    .Some(text)
+}
+
+// Early-terminating body text cleaner (capped at 8,000 chars).
+pub fn clean_text(s: str) -> Option<str> {
+    let stripped = strip_system_reminders(s)
+    let trimmed = std.text.trim(stripped)
+    if trimmed.is_empty() { return .None }
+    // Bound raw scan early so multi-MB tool outputs never do full-file newline collapse.
+    let bytes: [u8] = trimmed
+    let len = bytes.len()
+    let cap = if len < 8192u64 { len } else { 8192u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let chars: u64 = 0
+    let i: u64 = 0
+    let truncated = false
+    loop {
+        if i >= len { break }
+        if chars >= 8000u64 {
+            truncated = true
+            break
+        }
+        if bytes[i] == 10u8 {
+            let start = i
+            while i < len && bytes[i] == 10u8 { i += 1 }
+            let run = i - start
+            if run >= 2u64 {
+                out.push_byte(10u8)
+                out.push_byte(10u8)
+                chars += 2u64
+            } else {
+                out.push_byte(10u8)
+                chars += 1u64
+            }
+        } else if bytes[i] == 13u8 {
+            i += 1u64
+        } else {
+            let step = byte_char_step(bytes, i)
+            let end = if i + step > len { len } else { i + step }
+            out.push_bytes(bytes[i..end])
+            chars += 1u64
+            i = end
+        }
+    }
+    if out.is_empty() { return .None }
+    if truncated {
+        out.push_str("\n\n...")
+    }
+    let final_str = std.text.trim(std.text.from_utf8_lossy(out.view_of()))
+    if final_str.is_empty() { .None } else { .Some(final_str) }
+}
+
+pub fn normalized_search(s: str) -> str {
+    ascii_lower(std.text.trim(s))
+}
+
+pub fn pad2(n: u64) -> str {
+    let out = ""
+    if n < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+pub fn format_bytes_short(n: u64) -> str {
+    if n < 1024u64 { return "${n} B" }
+    if n < 1_048_576u64 {
+        let kb = n / 1024u64
+        return "${kb} KB"
+    }
+    let mb10 = (n * 10u64) / 1_048_576u64
+    let whole = mb10 / 10u64
+    let frac = mb10 % 10u64
+    "${whole}.${frac} MB"
+}
+
+// ---------------------------------------------------------------------------
+// Bounded file I/O (never loads 594 MB files into RAM!)
+// ---------------------------------------------------------------------------
+
+pub struct HeadReadResult {
+    pub bytes: Vec<u8>
+    pub file_size: u64
+    pub mtime_ns: i64
+}
+
+pub fn read_file_head(path: str, max_bytes: u64) -> Option<HeadReadResult> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    let to_read = if st.len < max_bytes { st.len } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(to_read)
+    if to_read > 0u64 {
+        let _ = try { std.sys.Fs.read_at(fd, 0u64, to_read, mut buf)? } catch { std.sys.IoError { .. } => return .None }
+    }
+    .Some(HeadReadResult {
+        bytes: std.bytes.Bytes.into_vec(move buf),
+        file_size: st.len,
+        mtime_ns: st.modified.ns,
+    })
+}
+
+pub struct TailReadResult {
+    pub text: str
+    pub file_size: u64
+    pub mtime_ns: i64
+    pub truncated: bool
+}
+
+// Reads the entire file if <= max_bytes, OR the last `max_bytes` aligned to a
+// newline boundary for huge JSONL files so recent messages load in <5 ms.
+pub fn read_file_tail_lines(path: str, max_bytes: u64) -> Option<TailReadResult> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    let truncated = st.len > max_bytes
+    let offset = if truncated { st.len - max_bytes } else { 0u64 }
+    let to_read = if truncated { max_bytes } else { st.len }
+    let buf = std.bytes.Bytes.with_capacity(to_read)
+    if to_read > 0u64 {
+        let _ = try { std.sys.Fs.read_at(fd, offset, to_read, mut buf)? } catch { std.sys.IoError { .. } => return .None }
+    }
+    let slice = buf.view_of()
+    let start: u64 = 0u64
+    if truncated {
+        // Advance past the first partial line so every parsed JSONL line is intact.
+        let i: u64 = 0u64
+        loop {
+            if i >= slice.len() { break }
+            if slice[i] == 10u8 {
+                start = i + 1u64
+                break
+            }
+            i += 1u64
+        }
+    }
+    let text = if start < slice.len() {
+        std.text.from_utf8_lossy(slice[start..slice.len()])
+    } else {
+        ""
+    }
+    .Some(TailReadResult {
+        text,
+        file_size: st.len,
+        mtime_ns: st.modified.ns,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shell / paths / executables
+// ---------------------------------------------------------------------------
+
+pub fn shell_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(len + 4u64)
+    out.push_byte(39u8)
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        if bytes[i] == 39u8 {
+            out.push_bytes(bytes[start..i])
+            out.push_str("'\\''")
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push_bytes(bytes[start..len])
+    out.push_byte(39u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn make_command(executable: str, args: [str], working_directory: Option<str>) -> str {
+    let cmd = shell_escape(executable)
+    for a in args {
+        cmd.push(" ")
+        cmd.push(shell_escape(a))
+    }
+    match working_directory {
+        .Some(dir) if !dir.is_empty() => "cd ${shell_escape(dir)} && ${cmd}",
+        _ => cmd,
+    }
+}
+
+pub fn home_directory() -> str needs { std.sys.Env } {
+    std.sys.home_dir() ?? "/"
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    if b.starts_with("/") { return b.clone() }
+    if a.is_empty() { return b.clone() }
+    if a.ends_with("/") { return "${a}${b}" }
+    "${a}/${b}"
+}
+
+pub fn parent_dir(p: str) -> str {
+    let bytes: [u8] = p
+    let end = bytes.len()
+    loop {
+        if end <= 1u64 { break }
+        if bytes[end - 1u64] != 47u8 { break }
+        end -= 1
+    }
+    if end == 0u64 { return "" }
+    let slash_opt: Option<u64> = try {
+        Option<u64>.Some(std.text.rfind(p[0..end], "/")?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    match slash_opt {
+        .None => "",
+        .Some(0u64) => "/",
+        .Some(ix) => p[0..ix].clone(),
+    }
+}
+
+pub fn file_name(p: str) -> str {
+    let bytes: [u8] = p
+    let end = bytes.len()
+    loop {
+        if end <= 1u64 { break }
+        if bytes[end - 1u64] != 47u8 { break }
+        end -= 1
+    }
+    if end == 0u64 { return "" }
+    let slash_opt: Option<u64> = try {
+        Option<u64>.Some(std.text.rfind(p[0..end], "/")?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    match slash_opt {
+        .Some(ix) => p[ix + 1u64..end].clone(),
+        .None => p[0..end].clone(),
+    }
+}
+
+pub fn repo_basename(p: str) -> str {
+    let name = file_name(p)
+    if name.is_empty() { "~" } else { name }
+}
+
+pub fn file_stem(name: str) -> str {
+    let name_opt: Option<u64> = try {
+        Option<u64>.Some(std.text.rfind(name, ".")?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    match name_opt {
+        .Some(ix) if ix > 0u64 => name[0..ix].clone(),
+        _ => name.clone(),
+    }
+}
+
+pub fn path_extension(p: str) -> str {
+    let name = file_name(p)
+    let dot_opt: Option<u64> = try {
+        Option<u64>.Some(std.text.rfind(name, ".")?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    match dot_opt {
+        .Some(ix) if ix + 1u64 < name.len() => name[ix + 1u64..].clone(),
+        _ => "",
+    }
+}
+
+pub fn ends_with_ignore_ascii_case(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    if sb.len() < xb.len() { return false }
+    let off = sb.len() - xb.len()
+    for i in 0..xb.len() {
+        let a = sb[off + i]
+        let b = xb[i]
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn path_components(p: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = std.text.split(p, "/")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 65u8 + 10u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 97u8 + 10u8 }
+    else { 255u8 }
+}
+
+pub fn percent_decode(s: str) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let b = bytes[i]
+        if b == 37u8 && i + 2u64 < len {
+            let hi = hex_val(bytes[i + 1u64])
+            let lo = hex_val(bytes[i + 2u64])
+            if hi != 255u8 && lo != 255u8 {
+                out.push_byte(hi * 16u8 + lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn file_url_to_path(s: str) -> Option<str> {
+    if !s.starts_with("file://") { return .None }
+    let rest = s[7u64..]
+    if rest.starts_with("/") { .Some(percent_decode(rest)) } else { .None }
+}
+
+pub fn executable_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind == std.sys.FileKind.File && (st.mode & 0o111u16) != 0u16
+}
+
+fn push_unique_str_set(mut out: Vec<str>, mut seen: Set<str>, s: str) {
+    if seen.insert(s.clone()) {
+        out.push(s.clone())
+    }
+}
+
+pub fn path_entries() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    let seen = Set.new<str>()
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let parts = std.text.split(path_env, ":")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() { push_unique_str_set(mut out, mut seen, parts[i]) }
+    }
+    let home = home_directory()
+    push_unique_str_set(mut out, mut seen, path_join(home, ".local/bin"))
+    push_unique_str_set(mut out, mut seen, path_join(home, ".bun/bin"))
+    push_unique_str_set(mut out, mut seen, path_join(home, ".npm-global/bin"))
+    push_unique_str_set(mut out, mut seen, path_join(home, ".yarn/bin"))
+    push_unique_str_set(mut out, mut seen, path_join(home, ".cargo/bin"))
+    push_unique_str_set(mut out, mut seen, path_join(home, "go/bin"))
+    push_unique_str_set(mut out, mut seen, "/opt/homebrew/bin")
+    push_unique_str_set(mut out, mut seen, "/opt/homebrew/sbin")
+    push_unique_str_set(mut out, mut seen, "/usr/local/bin")
+    push_unique_str_set(mut out, mut seen, "/usr/local/sbin")
+    push_unique_str_set(mut out, mut seen, "/usr/bin")
+    push_unique_str_set(mut out, mut seen, "/bin")
+    push_unique_str_set(mut out, mut seen, "/usr/sbin")
+    push_unique_str_set(mut out, mut seen, "/sbin")
+    out
+}
+
+pub fn resolve_executable_in(name: str, dirs: [str]) -> str needs { std.sys.Fs } {
+    if name.contains("/") {
+        return name.clone()
+    }
+    for i in 0..dirs.len() {
+        let candidate = path_join(dirs[i], name)
+        if executable_exists(candidate) { return candidate }
+    }
+    name.clone()
+}
+
+pub fn resolve_executable(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") {
+        return name.clone()
+    }
+    let dirs = path_entries()
+    resolve_executable_in(name, dirs.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps (fast ISO-8601 dispatch without throwing on every line)
+// ---------------------------------------------------------------------------
+
+pub fn timestamp_from_unix_seconds(secs: f64) -> Option<std.time.Timestamp> {
+    if !(secs > 0.0) { return .None }
+    if secs > 9_000_000_000.0 { return .None }
+    let ns = (secs * 1_000_000_000.0).to_i64()
+    .Some(std.time.Timestamp { ns })
+}
+
+pub fn timestamp_from_numeric(x: f64) -> Option<std.time.Timestamp> {
+    if !(x > 0.0) { return .None }
+    if x > 1_000_000_000_000.0 {
+        timestamp_from_unix_seconds(x / 1000.0)
+    } else {
+        timestamp_from_unix_seconds(x)
+    }
+}
+
+pub fn parse_timestamp(s: str) -> Option<std.time.Timestamp> {
+    let trimmed = std.text.trim(s)
+    if trimmed.is_empty() { return .None }
+    let bytes: [u8] = trimmed
+    // Fast path for ISO-8601 / RFC-3339 (YYYY-MM-DD...): avoid failing parse_f64 first.
+    if bytes.len() >= 10u64 && bytes[4u64] == 45u8 {
+        return try {
+            Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(trimmed)?)
+        } catch {
+            std.Malformed {} => .None
+        }
+    }
+    let numeric: Option<f64> = try {
+        Option<f64>.Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed {} => .None
+    }
+    if numeric is .Some(x) {
+        return timestamp_from_numeric(x)
+    }
+    try {
+        Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(trimmed)?)
+    } catch {
+        std.Malformed {} => .None
+    }
+}
+
+pub fn timestamp_ref_seconds(t: std.time.Timestamp) -> f64 {
+    t.ns.to_f64() / 1_000_000_000.0 - 978_307_200.0
+}
+
+pub fn timestamp_from_ref_seconds(secs: f64) -> Option<std.time.Timestamp> {
+    timestamp_from_unix_seconds(secs + 978_307_200.0)
+}
+
+pub fn timestamp_unix_seconds(t: std.time.Timestamp) -> f64 {
+    t.ns.to_f64() / 1_000_000_000.0
+}
+
+fn format_clock_short(dt: std.time.DateTime) -> str {
+    let h24 = dt.time.hour.to_u64()
+    let h12 = h24 % 12u64
+    let hh = if h12 == 0u64 { 12u64 } else { h12 }
+    let out = ""
+    std.text.push_u64(mut out, hh)
+    out.push(":")
+    std.text.push(mut out, pad2(dt.time.minute.to_u64()))
+    out.push(" ")
+    out.push(if h24 < 12u64 { "AM" } else { "PM" })
+    out
+}
+
+fn local_or_utc(t: std.time.Timestamp) -> std.time.DateTime needs { std.sys.Clock } {
+    try {
+        std.time.local(t)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(t)
+    }
+}
+
+pub fn format_time_short(ts: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    format_clock_short(local_or_utc(ts))
+}
+
+pub fn format_absolute(ts: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let dt = local_or_utc(ts)
+    let month = std.time.month_short(dt.date.month)
+    let day = dt.date.day.to_u64()
+    let h24 = dt.time.hour.to_u64()
+    let h12 = h24 % 12u64
+    let hh = if h12 == 0u64 { 12u64 } else { h12 }
+    let ampm = if h24 < 12u64 { "AM" } else { "PM" }
+    "${month} ${day}, ${dt.date.year} at ${hh}:${pad2(dt.time.minute.to_u64())}:${pad2(dt.time.second.to_u64())} ${ampm}"
+}
+
+pub fn civil_days(year: i64, month: i64, day: i64) -> i64 {
+    let yy = if month <= 2i64 { year - 1i64 } else { year }
+    let era0 = yy / 400i64
+    let era = if yy < 0i64 && yy % 400i64 != 0i64 { era0 - 1i64 } else { era0 }
+    let yoe = yy - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn local_offset_seconds(now: std.time.Timestamp) -> i64 needs { std.sys.Clock } {
+    let local_dt = try { std.time.local(now)? } catch { std.sys.IoError { .. } => return 0i64 }
+    let utc_dt = std.time.utc(now)
+    let ld = civil_days(local_dt.date.year.to_i64(), local_dt.date.month.to_i64(), local_dt.date.day.to_i64())
+    let ud = civil_days(utc_dt.date.year.to_i64(), utc_dt.date.month.to_i64(), utc_dt.date.day.to_i64())
+    let ls = ld * 86400i64 + local_dt.time.hour.to_i64() * 3600i64 + local_dt.time.minute.to_i64() * 60i64 + local_dt.time.second.to_i64()
+    let us = ud * 86400i64 + utc_dt.time.hour.to_i64() * 3600i64 + utc_dt.time.minute.to_i64() * 60i64 + utc_dt.time.second.to_i64()
+    ls - us
+}
+
+pub fn format_time_short_at(ts: std.time.Timestamp, offset_s: i64) -> str {
+    format_clock_short(std.time.at_offset(ts, offset_s))
+}
+
+pub fn format_absolute_at(ts: std.time.Timestamp, offset_s: i64) -> str {
+    let dt = std.time.at_offset(ts, offset_s)
+    let month = std.time.month_short(dt.date.month)
+    let day = dt.date.day.to_u64()
+    let h24 = dt.time.hour.to_u64()
+    let h12 = h24 % 12u64
+    let hh = if h12 == 0u64 { 12u64 } else { h12 }
+    let ampm = if h24 < 12u64 { "AM" } else { "PM" }
+    "${month} ${day}, ${dt.date.year} at ${hh}:${pad2(dt.time.minute.to_u64())}:${pad2(dt.time.second.to_u64())} ${ampm}"
+}
+
+pub fn format_relative_compact(ts: std.time.Timestamp, now: std.time.Timestamp, offset_s: i64) -> str {
+    let diff = now.ns - ts.ns
+    if diff < 0i64 { return "now" }
+    let secs = diff / 1_000_000_000i64
+    if secs < 60i64 { return "now" }
+    if secs < 3600i64 {
+        let m = secs / 60i64
+        return "${m}m"
+    }
+    if secs < 86400i64 {
+        let h = secs / 3600i64
+        return "${h}h"
+    }
+    if secs < 604800i64 {
+        let d = secs / 86400i64
+        return "${d}d"
+    }
+    let dt = std.time.at_offset(ts, offset_s)
+    let month = std.time.month_short(dt.date.month)
+    let day = dt.date.day.to_u64()
+    "${month} ${day}"
+}
+
+pub fn format_relative(ts: std.time.Timestamp, now: std.time.Timestamp) -> str {
+    let diff = ts.ns - now.ns
+    let future = diff > 0
+    let abs_ns = if diff < 0 { -diff } else { diff }
+    let secs = abs_ns / 1_000_000_000
+    if secs < 45 {
+        return "now"
+    }
+    if secs < 90 {
+        return if future { "in 1 minute" } else { "1 minute ago" }
+    }
+    if secs < 2700 {
+        let n = secs / 60
+        return if future { "in ${n} minutes" } else { "${n} minutes ago" }
+    }
+    if secs < 5400 {
+        return if future { "in 1 hour" } else { "1 hour ago" }
+    }
+    if secs < 79200 {
+        let n = secs / 3600
+        return if future { "in ${n} hours" } else { "${n} hours ago" }
+    }
+    if secs < 129600 {
+        return if future { "tomorrow" } else { "yesterday" }
+    }
+    if secs < 561600 {
+        let n = secs / 86400
+        return if future { "in ${n} days" } else { "${n} days ago" }
+    }
+    if secs < 2_419_200 {
+        let n = secs / 604800
+        let w = if n == 1 { "week" } else { "weeks" }
+        return if future { "in ${n} ${w}" } else { "${n} ${w} ago" }
+    }
+    if secs < 31_536_000 {
+        let n0 = secs / 2_629_746
+        let n = if n0 < 1 { 1 } else { n0 }
+        let m = if n == 1 { "month" } else { "months" }
+        return if future { "in ${n} ${m}" } else { "${n} ${m} ago" }
+    }
+    let n = secs / 31_536_000
+    let y = if n == 1 { "year" } else { "years" }
+    if future { "in ${n} ${y}" } else { "${n} ${y} ago" }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers (non-cloning view inspection before touching payloads!)
+// ---------------------------------------------------------------------------
+
+pub fn json_parse(bytes: [u8]) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(std.json.Value.parse_bytes(bytes)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn json_parse_text(text: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn value_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        std.json.Value.Number { value } => .Some(value.text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn value_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => try {
+            Option<f64>.Some(std.num.parse_f64(value.text)?)
+        } catch {
+            std.Malformed {} => .None
+        }
+        std.json.Value.Str { value } => try {
+            Option<f64>.Some(std.num.parse_f64(value)?)
+        } catch {
+            std.Malformed {} => .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn value_as_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let direct: Option<i64> = try {
+                Option<i64>.Some(std.num.parse_i64(value.text)?)
+            } catch {
+                std.Malformed {} | std.Overflow {} => .None
+            }
+            if direct is .Some(x) { return .Some(x) }
+            match value_as_f64(v) {
+                .Some(f) => .Some(f.to_i64()),
+                .None => .None,
+            }
+        }
+        std.json.Value.Str { value } => {
+            let direct: Option<i64> = try {
+                Option<i64>.Some(std.num.parse_i64(value)?)
+            } catch {
+                std.Malformed {} | std.Overflow {} => .None
+            }
+            if direct is .Some(x) { return .Some(x) }
+            match value_as_f64(v) {
+                .Some(f) => .Some(f.to_i64()),
+                .None => .None,
+            }
+        }
+        std.json.Value.Bool { value } => .Some(if value { 1i64 } else { 0i64 }),
+        _ => .None,
+    }
+}
+
+pub fn value_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        std.json.Value.Bool { value } => .Some(value),
+        std.json.Value.Number { value } => {
+            match value_as_f64(v) {
+                .Some(f) => .Some(f != 0.0),
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+// Inspects `view Value` directly so mismatched Arrays/Objects are NEVER cloned!
+pub fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.is_str() || child.is_number() {
+                value_as_str(child.to_owned())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn json_int(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.is_number() || child.is_str() || child.is_bool() {
+                value_as_i64(child.to_owned())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn json_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.is_number() || child.is_str() {
+                value_as_f64(child.to_owned())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.is_bool() || child.is_number() {
+                value_as_bool(child.to_owned())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn parse_timestamp_value(v: std.json.Value) -> Option<std.time.Timestamp> {
+    match v {
+        std.json.Value.Str { value } => parse_timestamp(value),
+        std.json.Value.Number { value } => {
+            match value_as_f64(v) {
+                .Some(x) => timestamp_from_numeric(x),
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_date(v: std.json.Value, key: str) -> Option<std.time.Timestamp> {
+    match v.get_view(key) {
+        .Some(child) => {
+            if child.is_str() || child.is_number() {
+                parse_timestamp_value(child.to_owned())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn json_is_array(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(child) => child.is_array(),
+        .None => false,
+    }
+}
+
+pub fn json_is_object(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(child) => child.is_object(),
+        .None => false,
+    }
+}
+
+pub fn json_array_len(v: std.json.Value) -> u64 {
+    if !v.is_array() { return 0u64 }
+    v.len()
+}
+
+pub fn json_array_at(v: std.json.Value, index: u64) -> Option<std.json.Value> {
+    match v.at_view(index) {
+        .Some(child) => .Some(child.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn value_prefix8(s: str) -> str {
+    let b = char_boundary_at(s, 8u64)
+    if b >= s.len() { s.clone() } else { s[0..b].clone() }
+}

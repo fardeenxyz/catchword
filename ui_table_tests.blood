@@ -1,0 +1,41 @@
+namespace sessionfinder
+
+priv fn table_text(src: str) -> str {
+    let .Some(t) = next_table(src, 0u64) else { return "none" }
+    "${t.cols}: ${std.text.join(t.cells, "/")}"
+}
+
+test "a table is split into cells" {
+    assert table_text("| A | B |\n|---|---|\n| 1 | 2 |\n| 3 |") == "2: A/B/1/2/3/"
+    assert table_text("A | B\n--- | ---\n| x | y |") == "2: A/B/x/y"
+    assert table_text("| a \\| b | `c` |\n|:--|--:|\n| 1 | 2 | 3 |") == "2: a | b/`c`/1/2"
+}
+
+test "text with bars is not a table" {
+    assert table_text("run a | b") == "none"
+    assert table_text("| A | B |\n| 1 | 2 |") == "none"
+    assert table_text("| A | B |\n|---|\n| 1 | 2 |") == "none"
+    assert !has_table("cat x | grep -|")
+}
+
+test "text around a table keeps its place" {
+    let src = "Before\n| A | B |\n|---|---|\n| 1 | 2 |\nAfter"
+    let .Some(t) = next_table(src, 0u64) else { assert false; return }
+    assert src[0u64..t.start] == "Before\n"
+    assert src[t.end..] == "\nAfter"
+}
+
+test "columns follow the rule line's alignment" {
+    let .Some(t) = next_table("|a|b|c|\n|:-|:-:|-:|\n|1|2|3|", 0u64) else { assert false; return }
+    assert t.align[0u64] == CellAlign.Start
+    assert t.align[1u64] == CellAlign.Center
+    assert t.align[2u64] == CellAlign.End
+}
+
+test "narrow columns keep their width when the rest must wrap" {
+    let fits = table_widths([100.0, 200.0], 400.0)
+    assert fits[0u64] == 100.0 && fits[1u64] == 200.0
+    let tight = table_widths([60.0, 900.0, 700.0], 560.0)
+    assert tight[0u64] == 60.0
+    assert tight[1u64] == 250.0 && tight[2u64] == 250.0
+}

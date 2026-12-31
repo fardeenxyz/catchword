@@ -1,0 +1,982 @@
+namespace sessionfinder
+
+// SQLite-backed catalog cache, provider watermarks, index stamps, and FTS5
+// transcript search for SessionFinderBlood.
+//
+// Storage lives under ~/Library/Application Support/SessionFinderBlood so the
+// Blood app never depends on or modifies the Swift app's cache or database.
+
+priv const SEARCH_CATALOG_VERSION: i64 = 1i64
+priv const SEARCH_SCHEMA_VERSION: i64 = 2i64
+priv const SEARCH_BODY_CHAR_LIMIT: u64 = 180_000u64
+priv const SEARCH_MIN_TOKEN_CHARS: u64 = 2u64
+priv const SEARCH_MAX_TOKENS: u64 = 8u64
+priv const SEARCH_SNIPPET_BEFORE: u64 = 80u64
+priv const SEARCH_SNIPPET_AFTER: u64 = 180u64
+priv const SEARCH_DEFAULT_LIMIT: u64 = 80u64
+priv const SEARCH_BUSY_TIMEOUT_MS: i64 = 5000i64
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+pub fn app_support_dir() -> str needs { std.sys.Env } {
+    path_join(path_join(home_directory(), "Library/Application Support"), "SessionFinderBlood")
+}
+
+pub fn catalog_cache_path() -> str needs { std.sys.Env } {
+    path_join(app_support_dir(), "SessionCatalog.json")
+}
+
+pub fn search_db_path() -> str needs { std.sys.Env } {
+    path_join(app_support_dir(), "search.sqlite")
+}
+
+// ---------------------------------------------------------------------------
+// Fs helpers (errors are swallowed: cache and index are rebuildable)
+// ---------------------------------------------------------------------------
+
+priv fn search_ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    let ok = true
+    let _ = try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => { ok = false }
+    }
+    ok
+}
+
+priv fn search_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option<str>.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed {} => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite connection & schema v2 management
+// ---------------------------------------------------------------------------
+
+pub struct CatalogLoadResult {
+    pub sessions: Vec<AgentSession>
+    pub watermarks: Map<str, FileStamp>
+}
+
+priv fn search_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA user_version")?
+    if rs.len() == 0u64 { return 0i64 }
+    match rs.cell(0u64, 0u64) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+// Guarded by PRAGMA user_version so already-migrated databases never run DDL
+// or dirty page 1 on open.
+priv fn search_ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if search_user_version(mut db)? >= SEARCH_SCHEMA_VERSION {
+        return
+    }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_search_documents (document_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, title TEXT NOT NULL, source_path TEXT NOT NULL, working_directory TEXT NOT NULL, last_updated REAL NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(title, body, content='session_search_documents', content_rowid='document_id', tokenize='unicode61 remove_diacritics 2')")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_ai AFTER INSERT ON session_search_documents BEGIN INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_ad AFTER DELETE ON session_search_documents BEGIN INSERT INTO session_search_fts(session_search_fts, rowid, title, body) VALUES('delete', old.document_id, old.title, old.body); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_au AFTER UPDATE ON session_search_documents BEGIN INSERT INTO session_search_fts(session_search_fts, rowid, title, body) VALUES('delete', old.document_id, old.title, old.body); INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS catalog_sessions (id TEXT PRIMARY KEY, provider TEXT NOT NULL, session_id TEXT NOT NULL, title TEXT NOT NULL, working_directory TEXT, source_path TEXT NOT NULL, last_updated_ns INTEGER, message_count INTEGER, model TEXT, detail TEXT, resume_command TEXT, resume_mode TEXT NOT NULL, source_mtime_ns INTEGER NOT NULL DEFAULT 0, source_size INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_catalog_updated ON catalog_sessions(last_updated_ns DESC)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS provider_watermarks (key TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_index_stamps (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
+    // Preserve already-indexed v1 FTS5 documents so they are not needlessly re-indexed on upgrade.
+    let _ = db.exec("INSERT OR IGNORE INTO session_index_stamps(session_id, mtime_ns, size) SELECT session_id, -1, 0 FROM session_search_documents")?
+    let _ = db.exec("PRAGMA user_version = 2")?
+}
+
+priv fn open_search_writer_at(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    try {
+        let db = bsqlite.Database.open_rw_trusted(path)?
+        errdefer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(SEARCH_BUSY_TIMEOUT_MS))
+        let _ = db.exec("PRAGMA journal_mode = WAL;")?
+        let _ = db.exec("PRAGMA synchronous = NORMAL;")?
+        let _ = db.exec("PRAGMA cache_size = -16384;")?
+        search_ensure_schema(mut db)?
+        Option<bsqlite.Database>.Some(move db)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn open_search_reader_at(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+    try {
+        let db = bsqlite.Database.open(path)?
+        errdefer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(SEARCH_BUSY_TIMEOUT_MS))
+        let _ = db.exec("PRAGMA cache_size = -16384;")?
+        Option<bsqlite.Database>.Some(move db)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn open_search_writer() -> Option<bsqlite.Database> needs { std.sys.Env, std.sys.Fs } {
+    if !search_ensure_dir(app_support_dir()) { return .None }
+    open_search_writer_at(search_db_path())
+}
+
+pub fn open_search_reader() -> Option<bsqlite.Database> needs { std.sys.Env, std.sys.Fs } {
+    open_search_reader_at(search_db_path())
+}
+
+priv fn search_finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(orphan) => {
+            match bsqlite.Statement.release_closed(move orphan) {
+                .None => (),
+                .Some(live) => bsqlite.internal.release_statement(move live),
+            }
+            fail bsqlite.Error.Usage
+        }
+    }
+}
+
+priv fn owned_opt_text(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(v) => bsqlite.OwnedVal.text(v),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn owned_opt_i64(opt: Option<i64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(v) => bsqlite.OwnedVal.Int(v),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn owned_opt_ts_ns(opt: Option<std.time.Timestamp>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(ts) => bsqlite.OwnedVal.Int(ts.ns),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn cell_str_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn cell_i64_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite catalog & watermark persistence
+// ---------------------------------------------------------------------------
+
+priv fn load_catalog_rows_from_db(mut db: bsqlite.Database) -> CatalogLoadResult needs { std.sys.Fs } {
+    let sessions = Vec.new<AgentSession>()
+    let watermarks = Map.new<str, FileStamp>()
+    let _ = try {
+        let rs = db.query("SELECT id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size FROM catalog_sessions ORDER BY last_updated_ns DESC")?
+        let rows = rs.len()
+        if rows > 0u64 {
+            sessions = Vec.with_capacity<AgentSession>(rows)
+        }
+        for r in 0..rows {
+            let raw_provider = cell_str_opt(rs, r, 1u64) ?? ""
+            let provider = match AgentProvider.from_raw(raw_provider) {
+                .Some(p) => p,
+                .None => continue,
+            }
+            let session_id = cell_str_opt(rs, r, 2u64) ?? ""
+            if session_id.is_empty() { continue }
+            let source_path = cell_str_opt(rs, r, 5u64) ?? ""
+            let stored_id = cell_str_opt(rs, r, 0u64) ?? ""
+            let id = if stored_id.is_empty() {
+                make_session_id(provider, session_id, source_path)
+            } else {
+                stored_id
+            }
+            let title = cell_str_opt(rs, r, 3u64) ?? ""
+            let working_directory = cell_str_opt(rs, r, 4u64)
+            let last_updated: Option<std.time.Timestamp> = match cell_i64_opt(rs, r, 6u64) {
+                .Some(ns) => .Some(std.time.Timestamp { ns }),
+                .None => .None,
+            }
+            let message_count = cell_i64_opt(rs, r, 7u64)
+            let model = cell_str_opt(rs, r, 8u64)
+            let detail = cell_str_opt(rs, r, 9u64)
+            let resume_command = cell_str_opt(rs, r, 10u64)
+            let resume_mode = ResumeMode.from_raw(cell_str_opt(rs, r, 11u64) ?? "direct")
+            let source_mtime_ns = cell_i64_opt(rs, r, 12u64) ?? 0i64
+            let raw_size = cell_i64_opt(rs, r, 13u64) ?? 0i64
+            let source_size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+            sessions.push(AgentSession {
+                id,
+                provider,
+                session_id,
+                title,
+                working_directory,
+                source_path,
+                last_updated,
+                message_count,
+                model,
+                detail,
+                resume_command,
+                resume_mode,
+                source_mtime_ns,
+                source_size,
+            })
+        }
+    } catch {
+        _ => ()
+    }
+    let _ = try {
+        let wms = db.query("SELECT key, mtime_ns, size FROM provider_watermarks")?
+        let rows = wms.len()
+        if rows > 0u64 {
+            watermarks = Map.with_capacity<str, FileStamp>(rows)
+        }
+        for r in 0..rows {
+            let key = cell_str_opt(wms, r, 0u64) ?? ""
+            if key.is_empty() { continue }
+            let mtime_ns = cell_i64_opt(wms, r, 1u64) ?? 0i64
+            let raw_size = cell_i64_opt(wms, r, 2u64) ?? 0i64
+            let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+            watermarks.insert(key, FileStamp { mtime_ns, size })
+        }
+    } catch {
+        _ => ()
+    }
+    CatalogLoadResult { sessions, watermarks }
+}
+
+pub fn load_catalog_from_db(mut db: bsqlite.Database) -> CatalogLoadResult needs { std.sys.Env, std.sys.Fs } {
+    let result = load_catalog_rows_from_db(mut db)
+    if result.sessions.is_empty() {
+        if load_catalog_cache_json() is .Some(legacy) {
+            result.sessions = move legacy
+        }
+    }
+    result
+}
+
+priv fn save_catalog_tx(mut tx: bsqlite.Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec("DELETE FROM catalog_sessions")?
+    if sessions.len() > 0u64 {
+        let st = tx.prepare("INSERT OR REPLACE INTO catalog_sessions(id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)")?
+        let run = try {
+            for i in 0..sessions.len() {
+                let s = sessions[i]
+                st.bind(1u32, bsqlite.OwnedVal.text(s.id))?
+                st.bind(2u32, bsqlite.OwnedVal.text(s.provider.raw_value()))?
+                st.bind(3u32, bsqlite.OwnedVal.text(s.session_id))?
+                st.bind(4u32, bsqlite.OwnedVal.text(s.title))?
+                st.bind(5u32, owned_opt_text(s.working_directory))?
+                st.bind(6u32, bsqlite.OwnedVal.text(s.source_path))?
+                st.bind(7u32, owned_opt_ts_ns(s.last_updated))?
+                st.bind(8u32, owned_opt_i64(s.message_count))?
+                st.bind(9u32, owned_opt_text(s.model))?
+                st.bind(10u32, owned_opt_text(s.detail))?
+                st.bind(11u32, owned_opt_text(s.resume_command))?
+                st.bind(12u32, bsqlite.OwnedVal.text(s.resume_mode.raw_value()))?
+                st.bind(13u32, bsqlite.OwnedVal.Int(s.source_mtime_ns))?
+                st.bind(14u32, bsqlite.OwnedVal.Int(s.source_size.to_i64()))?
+                let _ = st.step(mut tx)?
+                st.reset(mut tx)?
+            }
+        }
+        let fin = try search_finish_stmt(move st, mut tx)
+        if run is .Err(e) { fail e }
+        if fin is .Err(e) { fail e }
+    }
+    let _ = tx.exec("DELETE FROM provider_watermarks")?
+    if !watermarks.is_empty() {
+        let keys = watermarks.keys_view()
+        let vals = watermarks.values_view()
+        let wm_st = tx.prepare("INSERT OR REPLACE INTO provider_watermarks(key, mtime_ns, size) VALUES(?1, ?2, ?3)")?
+        let run = try {
+            for i in 0..keys.len() {
+                wm_st.bind(1u32, bsqlite.OwnedVal.text(keys[i]))?
+                wm_st.bind(2u32, bsqlite.OwnedVal.Int(vals[i].mtime_ns))?
+                wm_st.bind(3u32, bsqlite.OwnedVal.Int(vals[i].size.to_i64()))?
+                let _ = wm_st.step(mut tx)?
+                wm_st.reset(mut tx)?
+            }
+        }
+        let fin = try search_finish_stmt(move wm_st, mut tx)
+        if run is .Err(e) { fail e }
+        if fin is .Err(e) { fail e }
+    }
+}
+
+pub fn save_catalog_to_db(mut db: bsqlite.Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { std.sys.Fs } {
+    let _ = try {
+        let _ = db.transaction(|mut tx: bsqlite.Database| {
+            save_catalog_tx(mut tx, sessions, watermarks)?
+        })?
+    } catch {
+        _ => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy JSON catalog fallback & backwards-compatible wrappers
+// ---------------------------------------------------------------------------
+
+pub fn save_catalog_cache(sessions: Vec<AgentSession>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match open_search_writer() {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            save_catalog_to_db(mut db, sessions.view_of(), Map.new<str, FileStamp>())
+        }
+        .None => (),
+    }
+}
+
+pub fn load_catalog_cache() -> Option<Vec<AgentSession>> needs { std.sys.Env, std.sys.Fs } {
+    match open_search_reader() {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let loaded = load_catalog_from_db(mut db)
+            if !loaded.sessions.is_empty() {
+                return .Some(loaded.sessions)
+            }
+            .None
+        }
+        .None => load_catalog_cache_json(),
+    }
+}
+
+priv fn load_catalog_cache_json() -> Option<Vec<AgentSession>> needs { std.sys.Env, std.sys.Fs } {
+    let path = catalog_cache_path()
+    let text = match search_read_text_opt(path) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let root = match json_parse_text(text) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !root.is_object() { return .None }
+    let version = json_int(root, "version") ?? 0i64
+    if version != SEARCH_CATALOG_VERSION { return .None }
+    let sessions_val = match root.get_view("sessions") {
+        .Some(v) => v.to_owned(),
+        .None => return .None,
+    }
+    if !sessions_val.is_array() { return .None }
+    let out = Vec.new<AgentSession>()
+    let n = json_array_len(sessions_val)
+    for i in 0..n {
+        match json_array_at(sessions_val, i) {
+            .Some(item) => {
+                if item.is_object() {
+                    match search_session_from_json(item) {
+                        .Some(sess) => out.push(sess),
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    .Some(out)
+}
+
+priv fn search_session_from_json(v: std.json.Value) -> Option<AgentSession> {
+    let raw_provider = json_str(v, "provider") ?? ""
+    let provider = match AgentProvider.from_raw(raw_provider) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let session_id = json_str(v, "session_id") ?? ""
+    if session_id.is_empty() { return .None }
+    let source_path = json_str(v, "source_path") ?? ""
+    let title = json_str(v, "title") ?? ""
+    let computed_id = make_session_id(provider, session_id, source_path)
+    let id = match json_str(v, "id") {
+        .Some(stored) if !stored.is_empty() => stored,
+        _ => computed_id,
+    }
+    let working_directory: Option<str> = json_str(v, "working_directory")
+    let last_updated: Option<std.time.Timestamp> = match json_int(v, "last_updated_ns") {
+        .Some(ns) => .Some(std.time.Timestamp { ns: ns }),
+        .None => json_date(v, "last_updated"),
+    }
+    let message_count: Option<i64> = json_int(v, "message_count")
+    let model: Option<str> = json_str(v, "model")
+    let detail: Option<str> = json_str(v, "detail")
+    let resume_command: Option<str> = json_str(v, "resume_command")
+    let resume_mode = ResumeMode.from_raw(json_str(v, "resume_mode") ?? "direct")
+    .Some(AgentSession {
+        id: id,
+        provider: provider,
+        session_id: session_id,
+        title: title,
+        working_directory: working_directory,
+        source_path: source_path,
+        last_updated: last_updated,
+        message_count: message_count,
+        model: model,
+        detail: detail,
+        resume_command: resume_command,
+        resume_mode: resume_mode,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Search documents
+// ---------------------------------------------------------------------------
+
+pub struct SearchDocument {
+    pub session_id: str
+    pub provider: str
+    pub title: str
+    pub source_path: str
+    pub working_directory: str
+    pub last_updated: f64
+    pub message_count: i64
+    pub body: str
+    pub source_mtime_ns: i64 = 0i64
+    pub source_size: u64 = 0u64
+}
+
+pub fn make_search_document(s: AgentSession, result: TranscriptResult) -> SearchDocument {
+    search_document_from_transcript(s, result)
+}
+
+pub fn search_document_from_transcript(s: AgentSession, result: TranscriptResult) -> SearchDocument {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let budget: u64 = SEARCH_BODY_CHAR_LIMIT
+    for m in result.messages {
+        if m.kind is .Chat && budget > 0u64 && !m.text.is_empty() {
+            if !buf.is_empty() {
+                if budget < 2u64 { break }
+                buf.push_str("\n\n")
+                budget -= 2u64
+            }
+            let chars = char_count(m.text)
+            if chars <= budget {
+                buf.push_str(m.text)
+                budget -= chars
+            } else {
+                let b = char_boundary_at(m.text, budget)
+                buf.push_str(m.text[0..b])
+                budget = 0u64
+                break
+            }
+        }
+    }
+    let body = std.text.from_utf8_lossy(buf.view_of())
+    let last_updated: f64 = match s.last_updated {
+        .Some(ts) => timestamp_ref_seconds(ts),
+        .None => 0.0f64,
+    }
+    let message_count: i64 = match s.message_count {
+        .Some(n) => n,
+        .None => result.messages.len().to_i64(),
+    }
+    let working_directory: str = match s.working_directory {
+        .Some(dir) => dir.clone(),
+        .None => "",
+    }
+    SearchDocument {
+        session_id: s.id.clone(),
+        provider: s.provider.raw_value(),
+        title: s.title.clone(),
+        source_path: s.source_path.clone(),
+        working_directory: working_directory,
+        last_updated: last_updated,
+        message_count: message_count,
+        body: body,
+        source_mtime_ns: s.source_mtime_ns,
+        source_size: s.source_size,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FTS5 transcript index
+// ---------------------------------------------------------------------------
+
+// bsqlite's FTS5 implementation supports external-content tables with
+// unicode61 + triggers, but not snippet(), tokenchars, prefix= or UNINDEXED
+// columns. Snippets are therefore built in Blood from the matching body.
+
+pub fn indexed_stamps_from_db(mut db: bsqlite.Database) -> Map<str, FileStamp> needs { std.sys.Fs } {
+    let stamps = Map.new<str, FileStamp>()
+    let _ = try {
+        let rs = db.query("SELECT session_id, mtime_ns, size FROM session_index_stamps")?
+        let rows = rs.len()
+        if rows > 0u64 {
+            stamps = Map.with_capacity<str, FileStamp>(rows)
+        }
+        for r in 0..rows {
+            let sid = cell_str_opt(rs, r, 0u64) ?? ""
+            if sid.is_empty() { continue }
+            let mtime_ns = cell_i64_opt(rs, r, 1u64) ?? 0i64
+            let raw_size = cell_i64_opt(rs, r, 2u64) ?? 0i64
+            let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+            stamps.insert(sid, FileStamp { mtime_ns, size })
+        }
+    } catch {
+        _ => ()
+    }
+    if stamps.is_empty() {
+        let _ = try {
+            let rs = db.query("SELECT session_id FROM session_search_documents")?
+            let rows = rs.len()
+            if rows > 0u64 {
+                stamps = Map.with_capacity<str, FileStamp>(rows)
+            }
+            for r in 0..rows {
+                let sid = cell_str_opt(rs, r, 0u64) ?? ""
+                if !sid.is_empty() {
+                    stamps.insert(sid, FileStamp { mtime_ns: -1i64, size: 0u64 })
+                }
+            }
+        } catch {
+            _ => ()
+        }
+    }
+    stamps
+}
+
+priv fn search_upsert_rows_tx(mut tx: bsqlite.Database, docs: [SearchDocument]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let del_st = tx.prepare("DELETE FROM session_search_documents WHERE session_id = ?1")?
+    let ins_res = try tx.prepare("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+    let ins_st = match move ins_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            let _ = try search_finish_stmt(move del_st, mut tx)
+            fail e
+        }
+    }
+    let stamp_res = try tx.prepare("INSERT OR REPLACE INTO session_index_stamps(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)")
+    let stamp_st = match move stamp_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            let _ = try search_finish_stmt(move ins_st, mut tx)
+            let _ = try search_finish_stmt(move del_st, mut tx)
+            fail e
+        }
+    }
+    let run = try {
+        for i in 0..docs.len() {
+            let doc = docs[i]
+            del_st.bind(1u32, bsqlite.OwnedVal.text(doc.session_id))?
+            let _ = del_st.step(mut tx)?
+            del_st.reset(mut tx)?
+
+            ins_st.bind(1u32, bsqlite.OwnedVal.text(doc.session_id))?
+            ins_st.bind(2u32, bsqlite.OwnedVal.text(doc.provider))?
+            ins_st.bind(3u32, bsqlite.OwnedVal.text(doc.title))?
+            ins_st.bind(4u32, bsqlite.OwnedVal.text(doc.source_path))?
+            ins_st.bind(5u32, bsqlite.OwnedVal.text(doc.working_directory))?
+            ins_st.bind(6u32, bsqlite.OwnedVal.Real(doc.last_updated))?
+            ins_st.bind(7u32, bsqlite.OwnedVal.Int(doc.message_count))?
+            ins_st.bind(8u32, bsqlite.OwnedVal.text(doc.body))?
+            let _ = ins_st.step(mut tx)?
+            ins_st.reset(mut tx)?
+
+            stamp_st.bind(1u32, bsqlite.OwnedVal.text(doc.session_id))?
+            stamp_st.bind(2u32, bsqlite.OwnedVal.Int(doc.source_mtime_ns))?
+            stamp_st.bind(3u32, bsqlite.OwnedVal.Int(doc.source_size.to_i64()))?
+            let _ = stamp_st.step(mut tx)?
+            stamp_st.reset(mut tx)?
+        }
+    }
+    let fin3 = try search_finish_stmt(move stamp_st, mut tx)
+    let fin2 = try search_finish_stmt(move ins_st, mut tx)
+    let fin1 = try search_finish_stmt(move del_st, mut tx)
+    if run is .Err(e) { fail e }
+    if fin3 is .Err(e) { fail e }
+    if fin2 is .Err(e) { fail e }
+    if fin1 is .Err(e) { fail e }
+}
+
+pub fn upsert_search_documents_with_db(mut db: bsqlite.Database, docs: [SearchDocument]) needs { std.sys.Fs } {
+    if docs.len() == 0u64 { return }
+    let _ = try {
+        let _ = db.transaction(|mut tx: bsqlite.Database| {
+            search_upsert_rows_tx(mut tx, docs)?
+        })?
+    } catch {
+        _ => ()
+    }
+}
+
+pub fn upsert_search_documents(move docs: Vec<SearchDocument>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if docs.is_empty() { return }
+    match open_search_writer() {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            upsert_search_documents_with_db(mut db, docs.view_of())
+        }
+        .None => (),
+    }
+}
+
+pub fn index_search_document(move doc: SearchDocument) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let docs = Vec.new<SearchDocument>()
+    docs.push(move doc)
+    upsert_search_documents(move docs)
+}
+
+pub fn indexed_session_ids() -> std.Map<str, bool> needs { std.sys.Env, std.sys.Fs } {
+    let ids = std.Map.new<str, bool>()
+    match open_search_reader() {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            let stamps = indexed_stamps_from_db(mut db)
+            let keys = stamps.keys_view()
+            if keys.len() > 0u64 {
+                ids = std.Map.with_capacity<str, bool>(keys.len())
+            }
+            for i in 0..keys.len() {
+                ids.insert(keys[i].clone(), true)
+            }
+        }
+        .None => (),
+    }
+    ids
+}
+
+pub fn search_transcripts_with_db(mut db: bsqlite.Database, query: str, limit: u64) -> Vec<TranscriptSearchHit> needs { std.sys.Fs } {
+    let tokens = search_query_tokens(query)
+    if tokens.is_empty() { return Vec.new<TranscriptSearchHit>() }
+    let fts_query = search_fts_query(tokens)
+    let lim = if limit == 0u64 { SEARCH_DEFAULT_LIMIT } else { limit }
+    try {
+        let rs = db.query_params(
+            "SELECT d.session_id AS session_id, d.body AS body, d.document_id AS doc_id, bm25(session_search_fts) AS score FROM session_search_fts JOIN session_search_documents d ON d.document_id = session_search_fts.rowid WHERE session_search_fts MATCH ?1 ORDER BY score, doc_id LIMIT ?2",
+            [bsqlite.OwnedVal.text(fts_query), bsqlite.OwnedVal.Int(lim.to_i64())],
+        )?
+        let rows = rs.len()
+        let out = Vec.with_capacity<TranscriptSearchHit>(rows)
+        let tok_view = tokens.view_of()
+        for r in 0..rows {
+            let session_id = cell_str_opt(rs, r, 0u64) ?? ""
+            if !session_id.is_empty() {
+                let body = cell_str_opt(rs, r, 1u64) ?? ""
+                let snippet = search_snippet(body, tok_view)
+                out.push(TranscriptSearchHit { session_id: session_id, snippet: snippet })
+            }
+        }
+        out
+    } catch {
+        _ => Vec.new<TranscriptSearchHit>()
+    }
+}
+
+pub fn search_transcripts(query: str) -> Vec<TranscriptSearchHit> needs { std.sys.Env, std.sys.Fs } {
+    match open_search_reader() {
+        .Some(db) => {
+            defer bsqlite.Database.close(move db)
+            search_transcripts_with_db(mut db, query, SEARCH_DEFAULT_LIMIT)
+        }
+        .None => Vec.new<TranscriptSearchHit>(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query tokens and O(1)-window snippets
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn search_is_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+}
+
+priv fn search_query_tokens(query: str) -> Vec<str> {
+    let lower = ascii_lower(std.text.trim(query))
+    let bytes: [u8] = lower
+    let len = bytes.len()
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    loop {
+        if i >= len || out.len() >= SEARCH_MAX_TOKENS { break }
+        while i < len && !search_is_token_byte(bytes[i]) { i += 1u64 }
+        if i >= len { break }
+        let start = i
+        while i < len && search_is_token_byte(bytes[i]) { i += 1u64 }
+        if i - start >= SEARCH_MIN_TOKEN_CHARS {
+            out.push(lower[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn search_fts_query(tokens: Vec<str>) -> str {
+    let out = ""
+    for i in 0..tokens.len() {
+        if i > 0u64 { out.push(" AND ") }
+        out.push("\"")
+        out.push(tokens[i])
+        out.push("\"*")
+    }
+    out
+}
+
+// Case-insensitive ASCII substring search on raw byte slices, capped so
+// subsequent tokens only scan up to `limit` (the earliest match found so far).
+priv fn search_find_token_ci(haystack: str, needle: str, limit: u64) -> Option<u64> {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hlen = hb.len()
+    let nlen = nb.len()
+    if nlen == 0u64 || hlen < nlen || limit == 0u64 { return .None }
+    let max_start_excl = hlen - nlen + 1u64
+    let end = if limit < max_start_excl { limit } else { max_start_excl }
+    let b0 = nb[0u64]
+    let first_lo = if b0 >= 65u8 && b0 <= 90u8 { b0 + 32u8 } else { b0 }
+    let first_hi = if first_lo >= 97u8 && first_lo <= 122u8 { first_lo - 32u8 } else { first_lo }
+    let i: u64 = 0u64
+    loop {
+        if i >= end { break }
+        let c = hb[i]
+        if c == first_lo || c == first_hi {
+            let j: u64 = 1u64
+            let matched = true
+            while j < nlen {
+                let hc = hb[i + j]
+                let lhc = if hc >= 65u8 && hc <= 90u8 { hc + 32u8 } else { hc }
+                let nc = nb[j]
+                let lnc = if nc >= 65u8 && nc <= 90u8 { nc + 32u8 } else { nc }
+                if lhc != lnc {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Builds a compact snippet around the earliest token match using O(1) local
+// UTF-8 stepping around `match_pos` (never scanning full 180 KB bodies).
+priv fn search_snippet(body: str, tokens: [str]) -> Option<str> {
+    let bytes: [u8] = body
+    let len = bytes.len()
+    if len == 0u64 { return .None }
+    let match_pos: Option<u64> = .None
+    let limit = len
+    for i in 0..tokens.len() {
+        if limit == 0u64 { break }
+        if search_find_token_ci(body, tokens[i], limit) is .Some(pos) {
+            match_pos = .Some(pos)
+            limit = pos
+        }
+    }
+    let anchor = match match_pos {
+        .Some(pos) => pos,
+        .None => 0u64,
+    }
+    // Snap anchor onto a UTF-8 lead byte if needed.
+    while anchor > 0u64 && anchor < len && (bytes[anchor] & 0xC0u8) == 0x80u8 {
+        anchor -= 1u64
+    }
+    // Walk backward at most SEARCH_SNIPPET_BEFORE (80) UTF-8 codepoints.
+    let start_byte = anchor
+    let back: u64 = 0u64
+    while start_byte > 0u64 && back < SEARCH_SNIPPET_BEFORE {
+        start_byte -= 1u64
+        if (bytes[start_byte] & 0xC0u8) != 0x80u8 {
+            back += 1u64
+        }
+    }
+    // Walk forward at most SEARCH_SNIPPET_AFTER (180) UTF-8 codepoints.
+    let fwd_limit = match match_pos {
+        .Some(_) => SEARCH_SNIPPET_AFTER,
+        .None => SEARCH_SNIPPET_BEFORE + SEARCH_SNIPPET_AFTER,
+    }
+    let end_byte = anchor
+    let fwd: u64 = 0u64
+    while end_byte < len && fwd < fwd_limit {
+        let b = bytes[end_byte]
+        let step: u64 = if b < 0x80u8 { 1u64 }
+            else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+            else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+            else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+            else { 1u64 }
+        if end_byte + step > len {
+            end_byte = len
+            break
+        }
+        end_byte += step
+        fwd += 1u64
+    }
+    let collapsed = collapse_ws(body[start_byte..end_byte])
+    if collapsed.is_empty() { return .None }
+    let has_prefix = start_byte > 0u64
+    let has_suffix = end_byte < len
+    if !has_prefix && !has_suffix {
+        return .Some(collapsed)
+    }
+    let out = std.bytes.Bytes.with_capacity(collapsed.len() + 10u64)
+    if has_prefix { out.push_str(" ... ") }
+    out.push_str(collapsed)
+    if has_suffix { out.push_str(" ... ") }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+test "search query tokens and FTS query" {
+    let tokens = search_query_tokens("  Ghostty-Resume!!! a b_1 ")
+    assert tokens.len() == 2u64
+    assert tokens[0] == "ghostty-resume"
+    assert tokens[1] == "b_1"
+    let fts = search_fts_query(tokens)
+    assert fts == "\"ghostty-resume\"* AND \"b_1\"*"
+    assert search_query_tokens("a !!!").len() == 0u64
+}
+
+test "search snippets center on matching token with O(1) UTF-8 stepping" {
+    let prefix = ""
+    for i in 0..100u64 { prefix.push("x") }
+    let suffix = ""
+    for i in 0..300u64 { suffix.push("y") }
+    let body = "${prefix}   Ghostty\n\tlauncher   ${suffix}"
+    let tokens = Vec.new<str>()
+    tokens.push("ghostty")
+    let snippet = search_snippet(body, tokens.view_of()) ?? ""
+    assert snippet.contains("Ghostty launcher")
+    assert snippet.starts_with(" ... ")
+    assert snippet.ends_with(" ... ")
+
+    let short = search_snippet("Hello   Ghostty", tokens.view_of()) ?? ""
+    assert short == "Hello Ghostty"
+
+    // Earlier second token beats later first token via capped limit scan.
+    let multi = Vec.new<str>()
+    multi.push("later")
+    multi.push("early")
+    let multi_body = "start early token then middle padding then later token"
+    let msnip = search_snippet(multi_body, multi.view_of()) ?? ""
+    assert msnip.contains("early token")
+
+    // Multi-byte UTF-8 characters around match stay valid UTF-8.
+    let utf8_body = "héllo 😀 café Ghostty 🚀 world"
+    let usnip = search_snippet(utf8_body, tokens.view_of()) ?? ""
+    assert usnip.contains("Ghostty")
+    assert usnip.contains("😀")
+    assert (search_snippet("   \n\t  ", tokens.view_of()) is .None)
+}
+
+test "sqlite catalog, watermarks, stamps, and FTS5 roundtrip" {
+    provide { std.sys.MemFs } {
+        let path = "/test_search.sqlite"
+        let db = match open_search_writer_at(path) {
+            .Some(d) => move d,
+            .None => { assert false; return }
+        }
+        defer bsqlite.Database.close(move db)
+
+        // Schema version is set to 2.
+        assert (try search_user_version(mut db)) == .Ok(2i64)
+
+        let s1 = AgentSession.new(AgentProvider.Claude, "s1", "Fix Ghostty", "/tmp/s1.jsonl")
+        s1.working_directory = .Some("/Users/dev/project")
+        s1.last_updated = .Some(std.time.Timestamp { ns: 2_000_000_000i64 })
+        s1.message_count = .Some(12i64)
+        s1.model = .Some("claude-opus")
+        s1.source_mtime_ns = 12345i64
+        s1.source_size = 6789u64
+
+        let s2 = AgentSession.new(AgentProvider.Codex, "s2", "Older thread", "/tmp/s2.jsonl")
+        s2.last_updated = .Some(std.time.Timestamp { ns: 1_000_000_000i64 })
+        s2.resume_mode = ResumeMode.Picker
+
+        let sessions = Vec.new<AgentSession>()
+        sessions.push(s2.clone())
+        sessions.push(s1.clone())
+
+        let wms = Map.new<str, FileStamp>()
+        wms.insert("claude:dir", FileStamp { mtime_ns: 999i64, size: 42u64 })
+        save_catalog_to_db(mut db, sessions.view_of(), wms)
+
+        let loaded = load_catalog_rows_from_db(mut db)
+        assert loaded.sessions.len() == 2u64
+        // Ordered by last_updated_ns DESC so s1 comes first.
+        assert loaded.sessions[0].session_id == "s1"
+        assert loaded.sessions[0].source_mtime_ns == 12345i64
+        assert loaded.sessions[0].source_size == 6789u64
+        assert loaded.sessions[0].working_directory == .Some("/Users/dev/project")
+        assert loaded.sessions[1].session_id == "s2"
+        assert loaded.sessions[1].resume_mode == ResumeMode.Picker
+        assert loaded.watermarks.lookup("claude:dir") == .Some(FileStamp { mtime_ns: 999i64, size: 42u64 })
+
+        // FTS5 indexing + stamps + querying.
+        let msgs = Vec.new<TranscriptMessage>()
+        msgs.push(TranscriptMessage {
+            id: "m1",
+            role: TranscriptRole.User,
+            text: "Please optimize SQLite FTS5 indexing latency",
+        })
+        let doc = make_search_document(s1.clone(), TranscriptResult { messages: msgs })
+        assert doc.source_mtime_ns == 12345i64
+        assert doc.source_size == 6789u64
+        let docs = Vec.new<SearchDocument>()
+        docs.push(doc)
+        upsert_search_documents_with_db(mut db, docs.view_of())
+
+        let stamps = indexed_stamps_from_db(mut db)
+        assert stamps.lookup(s1.id) == .Some(FileStamp { mtime_ns: 12345i64, size: 6789u64 })
+
+        let hits = search_transcripts_with_db(mut db, "sqlite latency", 10u64)
+        assert hits.len() == 1u64
+        assert hits[0].session_id == s1.id
+        assert hits[0].snippet is .Some(sn) && sn.contains("SQLite FTS5")
+    }
+}
+
+test "sqlite reader open, schema v2 guard, and v1->v2 stamp migration" {
+    provide { std.sys.MemFs } {
+        let path = "/migrate_v1.sqlite"
+        // Simulate an existing v1 database with one FTS5 document and no v2 tables.
+        {
+            let v1 = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move v1)
+            let _ = v1.exec("CREATE TABLE session_search_documents (document_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, title TEXT NOT NULL, source_path TEXT NOT NULL, working_directory TEXT NOT NULL, last_updated REAL NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL)")?
+            let _ = v1.exec("CREATE VIRTUAL TABLE session_search_fts USING fts5(title, body, content='session_search_documents', content_rowid='document_id', tokenize='unicode61 remove_diacritics 2')")?
+            let _ = v1.exec("CREATE TRIGGER session_search_documents_ai AFTER INSERT ON session_search_documents BEGIN INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
+            let _ = v1.exec("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES('claude|legacy|/tmp/l.jsonl', 'claude', 'Legacy', '/tmp/l.jsonl', '/tmp', 0.0, 1, 'legacy transcript body')")?
+            let _ = v1.exec("PRAGMA user_version = 1")?
+        }
+        // Opening v2 writer upgrades cleanly and preserves existing v1 FTS5 docs in session_index_stamps.
+        {
+            let w = match open_search_writer_at(path) {
+                .Some(d) => move d,
+                .None => { assert false; return }
+            }
+            defer bsqlite.Database.close(move w)
+            assert (try search_user_version(mut w)) == .Ok(2i64)
+            let stamps = indexed_stamps_from_db(mut w)
+            assert stamps.lookup("claude|legacy|/tmp/l.jsonl") == .Some(FileStamp { mtime_ns: -1i64, size: 0u64 })
+            let hits = search_transcripts_with_db(mut w, "legacy transcript", 10u64)
+            assert hits.len() == 1u64
+        }
+        // Opening read-only via open_search_reader_at works and queries succeed.
+        {
+            let r = match open_search_reader_at(path) {
+                .Some(d) => move d,
+                .None => { assert false; return }
+            }
+            defer bsqlite.Database.close(move r)
+            let stamps = indexed_stamps_from_db(mut r)
+            assert stamps.lookup("claude|legacy|/tmp/l.jsonl") == .Some(FileStamp { mtime_ns: -1i64, size: 0u64 })
+            let hits = search_transcripts_with_db(mut r, "legacy", 10u64)
+            assert hits.len() == 1u64
+        }
+    }
+}

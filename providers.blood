@@ -1,0 +1,1841 @@
+namespace sessionfinder
+
+const scan_maximum_sessions_per_provider: u64 = 10_000u64
+const scan_maximum_visited_entries: u64 = 150_000u64
+const scan_head_initial_bytes: u64 = 65_536u64
+const scan_head_fallback_bytes: u64 = 262_144u64
+const scan_dict_max_bytes: u64 = 262_144u64
+
+// ---------------------------------------------------------------------------
+// Public incremental & compatibility entry points
+// ---------------------------------------------------------------------------
+
+pub struct IncrementalScanResult {
+    pub sessions: Vec<AgentSession>
+    pub watermarks: Map<str, FileStamp>
+    pub changed: bool
+}
+
+struct ScannedFile {
+    path: str
+    name: str
+    mtime_ns: i64
+    size: u64
+}
+
+struct JsonLinesHead {
+    objects: Vec<std.json.Value>
+    file_size: u64
+    mtime_ns: i64
+}
+
+struct ResolvedExecutables {
+    claude: str
+    codex: str
+    opencode: str
+    droid: str
+    pi: str
+    command_code: str
+    grok: str
+}
+
+struct ProviderScanOutcome {
+    sessions: Vec<AgentSession>
+    changed: bool
+    reused_all: bool = false
+    watermark: Option<FileStamp> = .None
+}
+
+pub fn scan_sessions_incremental(
+    cached_sessions: [AgentSession],
+    cached_watermarks: Map<str, FileStamp>,
+) -> IncrementalScanResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let home = home_directory()
+    let execs = resolve_all_executables()
+
+    let cached_claude = Vec.new<AgentSession>()
+    let cached_codex = Vec.new<AgentSession>()
+    let cached_opencode = Vec.new<AgentSession>()
+    let cached_factory = Vec.new<AgentSession>()
+    let cached_pi = Vec.new<AgentSession>()
+    let cached_cmd = Vec.new<AgentSession>()
+    let cached_grok = Vec.new<AgentSession>()
+
+    for i in 0..cached_sessions.len() {
+        let s = cached_sessions[i].clone()
+        match s.provider {
+            AgentProvider.Claude => cached_claude.push(move s),
+            AgentProvider.Codex => cached_codex.push(move s),
+            AgentProvider.OpenCode => cached_opencode.push(move s),
+            AgentProvider.Factory => cached_factory.push(move s),
+            AgentProvider.Pi => cached_pi.push(move s),
+            AgentProvider.CommandCode => cached_cmd.push(move s),
+            AgentProvider.Grok => cached_grok.push(move s),
+        }
+    }
+
+    let codex_wm = cached_watermarks.lookup("codex_db")
+    let opencode_wm = cached_watermarks.lookup("opencode_db")
+
+    let (r_claude, r_codex, r_opencode, r_factory, r_pi, r_cmd, r_grok) = scope {
+        let t_claude = fork { scan_claude_incremental(home, execs.claude, cached_claude) }
+        let t_codex = fork { scan_codex_incremental(home, execs.codex, cached_codex.len(), codex_wm) }
+        let t_opencode = fork { scan_opencode_incremental(home, execs.opencode, cached_opencode, opencode_wm) }
+        let t_factory = fork { scan_factory_incremental(home, execs.droid, cached_factory) }
+        let t_pi = fork { scan_pi_incremental(home, execs.pi, cached_pi) }
+        let t_cmd = fork { scan_command_code_incremental(home, execs.command_code, cached_cmd) }
+        let t_grok = fork { scan_grok_incremental(home, execs.grok, cached_grok) }
+        (
+            std.tasks.Task.join_ok(move t_claude),
+            std.tasks.Task.join_ok(move t_codex),
+            std.tasks.Task.join_ok(move t_opencode),
+            std.tasks.Task.join_ok(move t_factory),
+            std.tasks.Task.join_ok(move t_pi),
+            std.tasks.Task.join_ok(move t_cmd),
+            std.tasks.Task.join_ok(move t_grok),
+        )
+    }
+
+    let watermarks = Map.new<str, FileStamp>()
+    if r_codex.watermark is .Some(wm) {
+        watermarks.insert("codex_db", wm)
+    }
+    if r_opencode.watermark is .Some(wm) {
+        watermarks.insert("opencode_db", wm)
+    }
+
+    let changed = r_claude.changed
+        || r_codex.changed
+        || r_opencode.changed
+        || r_factory.changed
+        || r_pi.changed
+        || r_cmd.changed
+        || r_grok.changed
+
+    let codex_sessions = if r_codex.reused_all { move cached_codex } else { move r_codex.sessions }
+
+    let total = r_claude.sessions.len()
+        + codex_sessions.len()
+        + r_opencode.sessions.len()
+        + r_factory.sessions.len()
+        + r_pi.sessions.len()
+        + r_cmd.sessions.len()
+        + r_grok.sessions.len()
+
+    let combined = Vec.with_capacity<AgentSession>(total)
+    drain_into_vec(mut combined, move r_claude.sessions)
+    drain_into_vec(mut combined, move codex_sessions)
+    drain_into_vec(mut combined, move r_opencode.sessions)
+    drain_into_vec(mut combined, move r_factory.sessions)
+    drain_into_vec(mut combined, move r_pi.sessions)
+    drain_into_vec(mut combined, move r_cmd.sessions)
+    drain_into_vec(mut combined, move r_grok.sessions)
+
+    let deduplicated = scan_deduplicate(move combined)
+    let sorted = scan_sort_sessions(move deduplicated)
+    if !changed && sorted.len() != cached_sessions.len() {
+        changed = true
+    }
+
+    IncrementalScanResult {
+        sessions: sorted,
+        watermarks,
+        changed,
+    }
+}
+
+pub fn scan_sessions() -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let empty_cached = Vec.new<AgentSession>()
+    scan_sessions_incremental(empty_cached.view_of(), Map.new<str, FileStamp>()).sessions
+}
+
+pub fn scan_provider(provider: AgentProvider) -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs } {
+    let home = home_directory()
+    let execs = resolve_all_executables()
+    let empty = Vec.new<AgentSession>()
+    match provider {
+        AgentProvider.Claude => scan_claude_incremental(home, execs.claude, empty).sessions,
+        AgentProvider.Codex => scan_codex_incremental(home, execs.codex, 0u64, .None).sessions,
+        AgentProvider.OpenCode => scan_opencode_incremental(home, execs.opencode, empty, .None).sessions,
+        AgentProvider.Factory => scan_factory_incremental(home, execs.droid, empty).sessions,
+        AgentProvider.Pi => scan_pi_incremental(home, execs.pi, empty).sessions,
+        AgentProvider.CommandCode => scan_command_code_incremental(home, execs.command_code, empty).sessions,
+        AgentProvider.Grok => scan_grok_incremental(home, execs.grok, empty).sessions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared scanning helpers
+// ---------------------------------------------------------------------------
+
+fn resolve_all_executables() -> ResolvedExecutables needs { std.sys.Env, std.sys.Fs } {
+    let dirs = path_entries()
+    let dir_slice = dirs.view_of()
+    let cmd_exec = resolve_executable_in("cmd", dir_slice)
+    if cmd_exec == "cmd" {
+        let alt = resolve_executable_in("command-code", dir_slice)
+        if alt != "command-code" { cmd_exec = alt }
+    }
+    ResolvedExecutables {
+        claude: resolve_executable_in("claude", dir_slice),
+        codex: resolve_executable_in("codex", dir_slice),
+        opencode: resolve_executable_in("opencode", dir_slice),
+        droid: resolve_executable_in("droid", dir_slice),
+        pi: resolve_executable_in("pi", dir_slice),
+        command_code: cmd_exec,
+        grok: resolve_executable_in("grok", dir_slice),
+    }
+}
+
+fn drain_into_vec(mut dst: Vec<AgentSession>, move src: Vec<AgentSession>) {
+    let tmp = Vec.with_capacity<AgentSession>(src.len())
+    loop {
+        let item: Option<AgentSession> = try {
+            Option<AgentSession>.Some(src.pop()?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        match item {
+            .Some(s) => tmp.push(move s),
+            .None => break,
+        }
+    }
+    loop {
+        let item: Option<AgentSession> = try {
+            Option<AgentSession>.Some(tmp.pop()?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        match item {
+            .Some(s) => dst.push(move s),
+            .None => break,
+        }
+    }
+}
+
+fn build_cache_index(cached: [AgentSession]) -> Map<str, u64> {
+    let index = Map.new<str, u64>()
+    for i in 0..cached.len() {
+        index.insert(cached[i].source_path.clone(), i)
+    }
+    index
+}
+
+fn scan_first_str(obj: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        let found = json_str(obj, key)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+fn scan_str_equals(obj: std.json.Value, key: str, wanted: str) -> bool {
+    match json_str(obj, key) {
+        .Some(value) => value == wanted,
+        .None => false,
+    }
+}
+
+fn scan_message_role_is(obj: std.json.Value, wanted: str) -> bool {
+    match obj.get_view("message") {
+        .Some(message) => {
+            if message.is_object() {
+                match message.get_view("role") {
+                    .Some(role) => {
+                        if role.is_str() {
+                            if value_as_str(role.to_owned()) is .Some(r) {
+                                return r == wanted
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+fn scan_clean_string(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => clean_title(text),
+        .None => .None,
+    }
+}
+
+fn scan_optional_count(count: i64) -> Option<i64> {
+    if count == 0i64 { .None } else { .Some(count) }
+}
+
+fn scan_max_date(left: Option<std.time.Timestamp>, right: Option<std.time.Timestamp>) -> Option<std.time.Timestamp> {
+    if left is .Some(l) {
+        if right is .Some(r) {
+            if l.ns >= r.ns { return .Some(l) }
+            return .Some(r)
+        }
+        return .Some(l)
+    }
+    if right is .Some(r) { return .Some(r) }
+    .None
+}
+
+fn scan_timestamp_or_none(ns: i64) -> Option<std.time.Timestamp> {
+    if ns > 0i64 { .Some(std.time.Timestamp { ns }) } else { .None }
+}
+
+fn scan_text_content(v: std.json.Value) -> Option<str> {
+    if v.is_array() {
+        let count = v.len()
+        for i in 0..count {
+            match json_array_at(v, i) {
+                .Some(item) => {
+                    if scan_first_str(item, ["text", "value"]) is .Some(text) {
+                        return .Some(text)
+                    }
+                    match item.get_view("output") {
+                        .Some(output) => {
+                            if output.is_object() {
+                                if output.get_view("value") is .Some(val) {
+                                    if val.is_str() || val.is_number() {
+                                        if value_as_str(val.to_owned()) is .Some(text) {
+                                            return .Some(text)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        return .None
+    }
+    if v.is_object() {
+        return scan_first_str(v, ["text", "value"])
+    }
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn scan_title_from_object(obj: std.json.Value) -> Option<str> {
+    let named: Option<str> = json_str(obj, "sessionTitle")
+    if named.is_none() { named = json_str(obj, "title") }
+    if named.is_none() { named = json_str(obj, "summary") }
+    if named is .Some(raw) {
+        let cleaned = clean_title(raw)
+        if cleaned.is_some() { return cleaned }
+    }
+
+    match obj.get_view("content") {
+        .Some(content_view) => {
+            if content_view.is_str() {
+                if value_as_str(content_view.to_owned()) is .Some(raw) {
+                    let cleaned = clean_title(raw)
+                    if cleaned.is_some() { return cleaned }
+                }
+            } else if content_view.is_array() || content_view.is_object() {
+                let content = content_view.to_owned()
+                if scan_text_content(content) is .Some(text) {
+                    let cleaned = clean_title(text)
+                    if cleaned.is_some() { return cleaned }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    match obj.get_view("message") {
+        .Some(message) => {
+            if message.is_object() {
+                match message.get_view("content") {
+                    .Some(content_view) => {
+                        if content_view.is_str() {
+                            if value_as_str(content_view.to_owned()) is .Some(raw) {
+                                let cleaned = clean_title(raw)
+                                if cleaned.is_some() { return cleaned }
+                            }
+                        } else if content_view.is_array() || content_view.is_object() {
+                            let content = content_view.to_owned()
+                            if scan_text_content(content) is .Some(text) {
+                                let cleaned = clean_title(text)
+                                if cleaned.is_some() { return cleaned }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+
+    .None
+}
+
+fn scan_exists(path: str) -> bool needs { std.sys.Fs } {
+    let result: Result<bool, std.sys.IoError> = try { std.sys.Fs.exists(path)? }
+    match result {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+}
+
+fn scan_stat(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let result: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat(path)? }
+    match result {
+        .Ok(st) => .Some(FileStamp { mtime_ns: st.modified.ns, size: st.len }),
+        .Err(_) => .None,
+    }
+}
+
+fn scan_sqlite_stamp(db_path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let db_st = match scan_stat(db_path) {
+        .Some(st) => st,
+        .None => return .None,
+    }
+    let mtime_ns = db_st.mtime_ns
+    let size = db_st.size
+    let wal_path = "${db_path}-wal"
+    if scan_stat(wal_path) is .Some(wal_st) {
+        if wal_st.mtime_ns > mtime_ns { mtime_ns = wal_st.mtime_ns }
+        size += wal_st.size
+    }
+    .Some(FileStamp { mtime_ns, size })
+}
+
+fn scan_json_dictionary(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let head = match read_file_head(path, scan_dict_max_bytes) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if head.bytes.len() == 0u64 { return .None }
+    match json_parse(head.bytes.view_of()) {
+        .Some(value) => {
+            if value.is_object() { .Some(move value) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+fn scan_json_lines_head(path: str, max_lines: u64, max_bytes: u64) -> JsonLinesHead needs { std.sys.Fs } {
+    let out = Vec.new<std.json.Value>()
+    if max_lines == 0u64 || max_bytes == 0u64 {
+        return JsonLinesHead { objects: out, file_size: 0u64, mtime_ns: 0i64 }
+    }
+    let head = match read_file_head(path, max_bytes) {
+        .Some(h) => h,
+        .None => return JsonLinesHead { objects: out, file_size: 0u64, mtime_ns: 0i64 },
+    }
+    let data = head.bytes.view_of()
+    let limit = data.len()
+    let truncated = head.file_size > limit
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let lines: u64 = 0u64
+    while i <= limit && lines < max_lines {
+        let at_end = i == limit
+        if at_end || data[i] == 10u8 {
+            if at_end && truncated {
+                break
+            }
+            let end = i
+            if end > start && data[end - 1u64] == 13u8 {
+                end -= 1u64
+            }
+            let s = start
+            while s < end && is_space_byte(data[s]) { s += 1u64 }
+            if s < end {
+                lines += 1u64
+                if data[s] == 123u8 {
+                    if json_parse(data[s..end]) is .Some(value) {
+                        if value.is_object() { out.push(move value) }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    JsonLinesHead {
+        objects: out,
+        file_size: head.file_size,
+        mtime_ns: head.mtime_ns,
+    }
+}
+
+fn scan_first_conversation_title(path: str) -> Option<str> needs { std.sys.Fs } {
+    let head = scan_json_lines_head(path, 40u64, scan_head_initial_bytes)
+    for i in 0..head.objects.len() {
+        if scan_title_from_object(head.objects[i]) is .Some(title) {
+            return .Some(title)
+        }
+    }
+    if head.file_size > scan_head_initial_bytes {
+        let head2 = scan_json_lines_head(path, 40u64, scan_head_fallback_bytes)
+        for i in 0..head2.objects.len() {
+            if scan_title_from_object(head2.objects[i]) is .Some(title) {
+                return .Some(title)
+            }
+        }
+    }
+    .None
+}
+
+fn scan_recent_files(
+    root: str,
+    suffixes: [str],
+    max_count: u64,
+    max_depth: u64,
+    skip_fragments: [str],
+    skip_prefixes: [str],
+    skip_suffixes: [str],
+) -> Vec<ScannedFile> needs { std.sys.Fs } {
+    let candidates = Vec.new<ScannedFile>()
+    if max_count == 0u64 { return candidates }
+    if !scan_exists(root) { return candidates }
+
+    let directories = Vec.new<(str, u64)>()
+    directories.push((root.clone(), 0u64))
+    let next: u64 = 0u64
+    let visited: u64 = 0u64
+
+    while next < directories.len() && visited <= scan_maximum_visited_entries {
+        let directory = directories[next].0.clone()
+        let depth = directories[next].1
+        next += 1u64
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(directory)? }
+        match listed {
+            .Ok(entries) => {
+                let stop = for ei in 0..entries.len() {
+                    visited += 1u64
+                    if visited > scan_maximum_visited_entries {
+                        break true
+                    }
+                    let entry = entries[ei]
+                    if entry.kind == std.sys.FileKind.Dir {
+                        if depth < max_depth {
+                            let skip_dir = for si in 0..skip_fragments.len() {
+                                if entry.name == skip_fragments[si] || entry.name.contains(skip_fragments[si]) {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !skip_dir {
+                                directories.push((path_join(directory, entry.name), depth + 1u64))
+                            }
+                        }
+                        continue
+                    }
+
+                    // Filter by suffix, prefix, skip_suffixes, and skip_fragments BEFORE path_join / stat!
+                    let allowed = for xi in 0..suffixes.len() {
+                        if ends_with_ignore_ascii_case(entry.name, suffixes[xi]) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !allowed { continue }
+
+                    let skip_prefix = for pi in 0..skip_prefixes.len() {
+                        if entry.name.starts_with(skip_prefixes[pi]) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if skip_prefix { continue }
+
+                    let skip_suffix = for sxi in 0..skip_suffixes.len() {
+                        if ends_with_ignore_ascii_case(entry.name, skip_suffixes[sxi]) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if skip_suffix { continue }
+
+                    let skip_frag = for si in 0..skip_fragments.len() {
+                        if entry.name.contains(skip_fragments[si]) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if skip_frag { continue }
+
+                    let child = path_join(directory, entry.name)
+                    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat(child)? }
+                    match st_res {
+                        .Ok(st) => {
+                            if st.kind == std.sys.FileKind.Dir { continue }
+                            candidates.push(ScannedFile {
+                                path: child,
+                                name: entry.name.clone(),
+                                mtime_ns: st.modified.ns,
+                                size: st.len,
+                            })
+                        }
+                        .Err(_) => {}
+                    }
+                } else {
+                    false
+                }
+                if stop { break }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    candidates.sort_by(|a: ScannedFile, b: ScannedFile| -> std.Ordering {
+        if a.mtime_ns > b.mtime_ns { std.Ordering.Less }
+        else if a.mtime_ns < b.mtime_ns { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    while candidates.len() > max_count {
+        match try candidates.pop() {
+            .Ok(_) => {}
+            .Err(_) => break,
+        }
+    }
+    candidates
+}
+
+fn scan_cell_text(row_set: bsqlite.RowSet, row: u64, column: u64) -> str {
+    match row_set.cell(row, column) {
+        .Some(cell) => {
+            if cell.as_str() is .Some(text) { return text }
+            if cell.as_i64() is .Some(number) {
+                let out = ""
+                std.text.push_i64(mut out, number)
+                return out
+            }
+            if cell.as_f64() is .Some(number) { return std.text.show(number) }
+            ""
+        }
+        .None => "",
+    }
+}
+
+fn scan_query_sqlite(path: str, sql: str, columns: u64) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let rows = Vec.new<Vec<str>>()
+    let db = try { bsqlite.Database.open(path)? } catch { _ => return rows }
+    defer bsqlite.Database.close(move db)
+    let row_set = try { db.query(sql)? } catch { _ => return rows }
+    let row_count = row_set.len()
+    for r in 0..row_count {
+        let row = Vec.with_capacity<str>(columns)
+        for c in 0..columns {
+            row.push(scan_cell_text(row_set, r, c))
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+fn scan_command_code_working_directory(file_path: str, projects_root: str) -> Option<str> needs { std.sys.Fs } {
+    let project_directory = parent_dir(file_path)
+    let relative = project_directory.replace("${projects_root}/", "")
+    let parts = std.text.split(relative, "/")
+    let first = ""
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            first = parts[i].clone()
+            break
+        }
+    }
+    if first.is_empty() { return .None }
+
+    let raw_components = std.text.split(first, "-")
+    let components = Vec.new<str>()
+    for i in 0..raw_components.len() {
+        if !raw_components[i].is_empty() {
+            components.push(raw_components[i].clone())
+        }
+    }
+    if components.len() < 2u64 { return .None }
+    if components[0] != "users" { return .None }
+
+    let path = "/Users/"
+    for i in 1..components.len() {
+        if i > 1u64 { path.push("/") }
+        path.push(components[i].clone())
+    }
+    if scan_exists(path) { .Some(path) } else { .None }
+}
+
+fn scan_has_session_parent(obj: std.json.Value) -> bool {
+    let parent: Option<str> = json_str(obj, "parentID")
+    if parent.is_none() { parent = json_str(obj, "parentId") }
+    if parent.is_none() { parent = json_str(obj, "parent_id") }
+    if parent is .Some(value) {
+        return !value.is_empty()
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Claude
+// ---------------------------------------------------------------------------
+
+struct ClaudeExtracted {
+    session_id: str
+    title_opt: Option<str>
+    cwd: Option<str>
+    updated: Option<std.time.Timestamp>
+    message_count: i64
+    model: Option<str>
+}
+
+fn extract_claude_fields(
+    objects: [std.json.Value],
+    initial_session_id: str,
+    file_mtime_ns: i64,
+) -> ClaudeExtracted {
+    let session_id = initial_session_id.clone()
+    let title_opt: Option<str> = .None
+    let cwd: Option<str> = .None
+    let updated: Option<std.time.Timestamp> = scan_timestamp_or_none(file_mtime_ns)
+    let message_count: i64 = 0i64
+    let model: Option<str> = .None
+
+    for oi in 0..objects.len() {
+        let object = objects[oi]
+        if json_str(object, "sessionId") is .Some(value) { session_id = value }
+        if cwd.is_none() {
+            if json_str(object, "cwd") is .Some(value) { cwd = .Some(value) }
+        }
+        if model.is_none() {
+            if json_str(object, "model") is .Some(value) { model = .Some(value) }
+        }
+        if title_opt.is_none() {
+            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+        }
+        updated = scan_max_date(updated, json_date(object, "timestamp"))
+        updated = scan_max_date(updated, json_date(object, "updatedAt"))
+        if scan_str_equals(object, "type", "user") || scan_message_role_is(object, "user") {
+            message_count += 1i64
+        }
+    }
+
+    ClaudeExtracted {
+        session_id,
+        title_opt,
+        cwd,
+        updated,
+        message_count,
+        model,
+    }
+}
+
+fn scan_claude_incremental(
+    home: str,
+    executable: str,
+    cached: Vec<AgentSession>,
+) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let sessions = Vec.with_capacity<AgentSession>(cached.len())
+    let cached_by_path = build_cache_index(cached.view_of())
+    let any_changed = false
+    let reused_count: u64 = 0u64
+
+    let projects_root = path_join(home, ".claude/projects")
+    let files = scan_recent_files(
+        projects_root,
+        [".jsonl"],
+        scan_maximum_sessions_per_provider,
+        1u64,
+        ["subagents", "tool-results", "astro", "screenshots", "memory"],
+        ["agent-"],
+        [],
+    )
+    for fi in 0..files.len() {
+        let file = files[fi]
+        if file.name.starts_with("agent-") { continue }
+        if file.size == 0u64 { continue }
+
+        if cached_by_path.lookup(file.path) is .Some(ci) {
+            let cs = cached[ci]
+            if cs.source_mtime_ns == file.mtime_ns && cs.source_size == file.size {
+                sessions.push(cs.clone())
+                reused_count += 1u64
+                continue
+            }
+        }
+
+        let filename_id = file_stem(file.name)
+        let head = scan_json_lines_head(file.path, 50u64, scan_head_initial_bytes)
+        let mtime_ns = if head.mtime_ns > 0i64 { head.mtime_ns } else { file.mtime_ns }
+        let file_size = if head.file_size > 0u64 { head.file_size } else { file.size }
+        let ext = extract_claude_fields(head.objects.view_of(), filename_id, mtime_ns)
+        let obj_count = head.objects.len()
+
+        if (ext.title_opt.is_none() || ext.cwd.is_none()) && file_size > scan_head_initial_bytes {
+            let head2 = scan_json_lines_head(file.path, 50u64, scan_head_fallback_bytes)
+            if head2.mtime_ns > 0i64 { mtime_ns = head2.mtime_ns }
+            if head2.file_size > 0u64 { file_size = head2.file_size }
+            obj_count = head2.objects.len()
+            ext = extract_claude_fields(head2.objects.view_of(), filename_id, mtime_ns)
+        }
+
+        if obj_count == 0u64 { continue }
+
+        let title = ext.title_opt ?? "Claude session ${value_prefix8(ext.session_id)}"
+        let command = make_command(executable, ["--resume", ext.session_id.clone()], ext.cwd)
+        let id = make_session_id(AgentProvider.Claude, ext.session_id, file.path)
+        sessions.push(AgentSession {
+            id,
+            provider: AgentProvider.Claude,
+            session_id: ext.session_id,
+            title,
+            working_directory: ext.cwd,
+            source_path: file.path.clone(),
+            last_updated: ext.updated,
+            message_count: scan_optional_count(ext.message_count),
+            model: ext.model,
+            detail: .Some("Claude project transcript"),
+            resume_command: .Some(command),
+            source_mtime_ns: mtime_ns,
+            source_size: file_size,
+        })
+        any_changed = true
+    }
+
+    let sessions_root = path_join(home, ".claude/sessions")
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(sessions_root)? }
+    match listed {
+        .Ok(entries) => {
+            for ei in 0..entries.len() {
+                let entry = entries[ei]
+                if entry.hidden || entry.name.starts_with(".") { continue }
+                if !ends_with_ignore_ascii_case(entry.name, ".json") { continue }
+                let path = path_join(sessions_root, entry.name)
+                let st = match scan_stat(path) {
+                    .Some(s) => s,
+                    .None => continue,
+                }
+                if st.size == 0u64 { continue }
+
+                if cached_by_path.lookup(path) is .Some(ci) {
+                    let cs = cached[ci]
+                    if cs.source_mtime_ns == st.mtime_ns && cs.source_size == st.size {
+                        sessions.push(cs.clone())
+                        reused_count += 1u64
+                        continue
+                    }
+                }
+
+                match scan_json_dictionary(path) {
+                    .Some(object) => {
+                        match json_str(object, "sessionId") {
+                            .Some(session_id) => {
+                                let cwd = json_str(object, "cwd")
+                                let updated: Option<std.time.Timestamp> = json_date(object, "updatedAt")
+                                if updated.is_none() { updated = json_date(object, "startedAt") }
+                                if updated.is_none() { updated = scan_timestamp_or_none(st.mtime_ns) }
+
+                                let detail = ""
+                                let have_part = false
+                                if json_str(object, "kind") is .Some(part) {
+                                    detail.push(part)
+                                    have_part = true
+                                }
+                                if json_str(object, "status") is .Some(part) {
+                                    if have_part { detail.push(" / ") }
+                                    detail.push(part)
+                                    have_part = true
+                                }
+                                if json_str(object, "version") is .Some(part) {
+                                    if have_part { detail.push(" / ") }
+                                    detail.push(part)
+                                }
+                                let title_text = if detail.is_empty() { "Claude session" } else { "Claude ${detail}" }
+                                let detail_field: Option<str> = if detail.is_empty() { .Some("Claude live session") } else { .Some(detail.clone()) }
+                                let command = make_command(executable, ["--resume", session_id.clone()], cwd)
+                                let id = make_session_id(AgentProvider.Claude, session_id, path)
+                                sessions.push(AgentSession {
+                                    id,
+                                    provider: AgentProvider.Claude,
+                                    session_id,
+                                    title: title_text,
+                                    working_directory: cwd,
+                                    source_path: path,
+                                    last_updated: updated,
+                                    detail: detail_field,
+                                    resume_command: .Some(command),
+                                    source_mtime_ns: st.mtime_ns,
+                                    source_size: st.size,
+                                })
+                                any_changed = true
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+
+    if reused_count != cached.len() || sessions.len() != cached.len() {
+        any_changed = true
+    }
+
+    ProviderScanOutcome {
+        sessions,
+        changed: any_changed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Factory Droid
+// ---------------------------------------------------------------------------
+
+struct FactoryExtracted {
+    session_id: str
+    title_opt: Option<str>
+    cwd: Option<str>
+    updated: Option<std.time.Timestamp>
+    message_count: i64
+}
+
+fn extract_factory_fields(
+    objects: [std.json.Value],
+    initial_session_id: str,
+    file_mtime_ns: i64,
+) -> FactoryExtracted {
+    let session_id = initial_session_id.clone()
+    let title_opt: Option<str> = .None
+    let cwd: Option<str> = .None
+    let updated: Option<std.time.Timestamp> = scan_timestamp_or_none(file_mtime_ns)
+    let message_count: i64 = 0i64
+
+    if objects.len() > 0u64 {
+        let first = objects[0]
+        if json_str(first, "id") is .Some(value) { session_id = value }
+        else if json_str(first, "sessionId") is .Some(value) { session_id = value }
+        else if json_str(first, "session_id") is .Some(value) { session_id = value }
+
+        let first_title: Option<str> = json_str(first, "sessionTitle")
+        if first_title.is_none() { first_title = json_str(first, "title") }
+        if first_title is .Some(raw) { title_opt = clean_title(raw) }
+        cwd = json_str(first, "cwd")
+    }
+
+    for oi in 0..objects.len() {
+        let object = objects[oi]
+        if json_str(object, "id") is .Some(value) { session_id = value }
+        else if json_str(object, "sessionId") is .Some(value) { session_id = value }
+        else if json_str(object, "session_id") is .Some(value) { session_id = value }
+        if title_opt.is_none() {
+            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+        }
+        if cwd.is_none() {
+            if json_str(object, "cwd") is .Some(value) { cwd = .Some(value) }
+        }
+        updated = scan_max_date(updated, json_date(object, "timestamp"))
+        if scan_message_role_is(object, "user") { message_count += 1i64 }
+    }
+
+    FactoryExtracted {
+        session_id,
+        title_opt,
+        cwd,
+        updated,
+        message_count,
+    }
+}
+
+fn scan_factory_incremental(
+    home: str,
+    executable: str,
+    cached: Vec<AgentSession>,
+) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let sessions = Vec.with_capacity<AgentSession>(cached.len())
+    let cached_by_path = build_cache_index(cached.view_of())
+    let any_changed = false
+    let reused_count: u64 = 0u64
+
+    let root = path_join(home, ".factory/sessions")
+    let files = scan_recent_files(
+        root,
+        [".jsonl"],
+        scan_maximum_sessions_per_provider,
+        2u64,
+        [],
+        [],
+        [],
+    )
+    for fi in 0..files.len() {
+        let file = files[fi]
+
+        if file.size > 0u64 {
+            if cached_by_path.lookup(file.path) is .Some(ci) {
+                let cs = cached[ci]
+                if cs.source_mtime_ns == file.mtime_ns && cs.source_size == file.size {
+                    sessions.push(cs.clone())
+                    reused_count += 1u64
+                    continue
+                }
+            }
+        }
+
+        let stem = file_stem(file.name)
+        let head = scan_json_lines_head(file.path, 30u64, scan_head_initial_bytes)
+        let mtime_ns = if head.mtime_ns > 0i64 { head.mtime_ns } else { file.mtime_ns }
+        let file_size = if head.file_size > 0u64 { head.file_size } else { file.size }
+        let ext = extract_factory_fields(head.objects.view_of(), stem, mtime_ns)
+
+        if (ext.title_opt.is_none() || ext.cwd.is_none()) && file_size > scan_head_initial_bytes {
+            let head2 = scan_json_lines_head(file.path, 30u64, scan_head_fallback_bytes)
+            if head2.mtime_ns > 0i64 { mtime_ns = head2.mtime_ns }
+            if head2.file_size > 0u64 { file_size = head2.file_size }
+            ext = extract_factory_fields(head2.objects.view_of(), stem, mtime_ns)
+        }
+
+        let settings_name = "${stem}.settings.json"
+        let settings_path = path_join(parent_dir(file.path), settings_name)
+        let model: Option<str> = .None
+        match scan_json_dictionary(settings_path) {
+            .Some(settings) => { model = json_str(settings, "model") }
+            .None => {}
+        }
+
+        let title = ext.title_opt ?? "Droid session ${value_prefix8(ext.session_id)}"
+        let command = make_command(executable, ["--resume", ext.session_id.clone()], ext.cwd)
+        let id = make_session_id(AgentProvider.Factory, ext.session_id, file.path)
+        sessions.push(AgentSession {
+            id,
+            provider: AgentProvider.Factory,
+            session_id: ext.session_id,
+            title,
+            working_directory: ext.cwd,
+            source_path: file.path.clone(),
+            last_updated: ext.updated,
+            message_count: scan_optional_count(ext.message_count),
+            model,
+            detail: .Some("Factory JSONL session"),
+            resume_command: .Some(command),
+            source_mtime_ns: mtime_ns,
+            source_size: file_size,
+        })
+        any_changed = true
+    }
+
+    if reused_count != cached.len() || sessions.len() != cached.len() {
+        any_changed = true
+    }
+
+    ProviderScanOutcome {
+        sessions,
+        changed: any_changed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pi
+// ---------------------------------------------------------------------------
+
+struct PiExtracted {
+    session_id: str
+    title_opt: Option<str>
+    cwd: Option<str>
+    updated: Option<std.time.Timestamp>
+    message_count: i64
+    model: Option<str>
+}
+
+fn extract_pi_fields(
+    objects: [std.json.Value],
+    initial_session_id: str,
+    file_mtime_ns: i64,
+) -> PiExtracted {
+    let session_id = initial_session_id.clone()
+    let cwd: Option<str> = .None
+    let title_opt: Option<str> = .None
+    let updated: Option<std.time.Timestamp> = scan_timestamp_or_none(file_mtime_ns)
+    let message_count: i64 = 0i64
+    let model: Option<str> = .None
+
+    for oi in 0..objects.len() {
+        let object = objects[oi]
+        if scan_str_equals(object, "type", "session") {
+            if json_str(object, "id") is .Some(value) { session_id = value }
+            if cwd.is_none() {
+                if json_str(object, "cwd") is .Some(value) { cwd = .Some(value) }
+            }
+            updated = scan_max_date(updated, json_date(object, "timestamp"))
+        } else if scan_str_equals(object, "type", "model_change") {
+            if model.is_none() {
+                if json_str(object, "modelId") is .Some(value) { model = .Some(value) }
+            }
+        }
+        if title_opt.is_none() {
+            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+        }
+        updated = scan_max_date(updated, json_date(object, "timestamp"))
+        if scan_str_equals(object, "role", "user") || scan_message_role_is(object, "user") {
+            message_count += 1i64
+        }
+    }
+
+    PiExtracted {
+        session_id,
+        title_opt,
+        cwd,
+        updated,
+        message_count,
+        model,
+    }
+}
+
+fn scan_pi_incremental(
+    home: str,
+    executable: str,
+    cached: Vec<AgentSession>,
+) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let sessions = Vec.with_capacity<AgentSession>(cached.len())
+    let cached_by_path = build_cache_index(cached.view_of())
+    let any_changed = false
+    let reused_count: u64 = 0u64
+
+    let root = path_join(home, ".pi/agent/sessions")
+    let files = scan_recent_files(
+        root,
+        [".jsonl"],
+        scan_maximum_sessions_per_provider,
+        2u64,
+        [".pi-agent-browser-artifacts"],
+        [],
+        [],
+    )
+    for fi in 0..files.len() {
+        let file = files[fi]
+        if file.size == 0u64 { continue }
+
+        if cached_by_path.lookup(file.path) is .Some(ci) {
+            let cs = cached[ci]
+            if cs.source_mtime_ns == file.mtime_ns && cs.source_size == file.size {
+                sessions.push(cs.clone())
+                reused_count += 1u64
+                continue
+            }
+        }
+
+        let filename = file_stem(file.name)
+        let name_parts = std.text.split(filename, "_")
+        let initial_id = if name_parts.len() > 0u64 {
+            name_parts[name_parts.len() - 1u64].clone()
+        } else {
+            filename
+        }
+
+        let head = scan_json_lines_head(file.path, 60u64, scan_head_initial_bytes)
+        let mtime_ns = if head.mtime_ns > 0i64 { head.mtime_ns } else { file.mtime_ns }
+        let file_size = if head.file_size > 0u64 { head.file_size } else { file.size }
+        let ext = extract_pi_fields(head.objects.view_of(), initial_id, mtime_ns)
+        let obj_count = head.objects.len()
+
+        if (ext.title_opt.is_none() || ext.cwd.is_none()) && file_size > scan_head_initial_bytes {
+            let head2 = scan_json_lines_head(file.path, 60u64, scan_head_fallback_bytes)
+            if head2.mtime_ns > 0i64 { mtime_ns = head2.mtime_ns }
+            if head2.file_size > 0u64 { file_size = head2.file_size }
+            obj_count = head2.objects.len()
+            ext = extract_pi_fields(head2.objects.view_of(), initial_id, mtime_ns)
+        }
+
+        if obj_count == 0u64 { continue }
+
+        let title = ext.title_opt ?? "Pi session ${value_prefix8(ext.session_id)}"
+        let command = make_command(executable, ["--session", file.path.clone()], ext.cwd)
+        let id = make_session_id(AgentProvider.Pi, ext.session_id, file.path)
+        sessions.push(AgentSession {
+            id,
+            provider: AgentProvider.Pi,
+            session_id: ext.session_id,
+            title,
+            working_directory: ext.cwd,
+            source_path: file.path.clone(),
+            last_updated: ext.updated,
+            message_count: scan_optional_count(ext.message_count),
+            model: ext.model,
+            detail: .Some("Pi JSONL session"),
+            resume_command: .Some(command),
+            source_mtime_ns: mtime_ns,
+            source_size: file_size,
+        })
+        any_changed = true
+    }
+
+    if reused_count != cached.len() || sessions.len() != cached.len() {
+        any_changed = true
+    }
+
+    ProviderScanOutcome {
+        sessions,
+        changed: any_changed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode
+// ---------------------------------------------------------------------------
+
+fn scan_opencode_incremental(
+    home: str,
+    executable: str,
+    cached: Vec<AgentSession>,
+    cached_db_watermark: Option<FileStamp>,
+) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let sessions = Vec.with_capacity<AgentSession>(cached.len())
+    let database = path_join(home, ".local/share/opencode/opencode.db")
+
+    let cached_db = Vec.new<AgentSession>()
+    let cached_json = Vec.new<AgentSession>()
+    for i in 0..cached.len() {
+        if cached[i].source_path == database {
+            cached_db.push(cached[i].clone())
+        } else {
+            cached_json.push(cached[i].clone())
+        }
+    }
+
+    let any_changed = false
+    let new_watermark: Option<FileStamp> = .None
+
+    match scan_sqlite_stamp(database) {
+        .Some(stamp) => {
+            new_watermark = .Some(stamp)
+            let db_unchanged = match cached_db_watermark {
+                .Some(prev) => prev == stamp && cached_db.len() > 0u64,
+                .None => false,
+            }
+            if db_unchanged {
+                drain_into_vec(mut sessions, move cached_db)
+            } else {
+                let query = """
+select session.id,
+       replace(replace(replace(coalesce(nullif(session.title, ''), session.slug, session.id), char(9), ' '), char(10), ' '), char(13), ' '),
+       replace(replace(replace(coalesce(nullif(session.directory, ''), project.worktree, ''), char(9), ' '), char(10), ' '), char(13), ' '),
+       session.time_updated,
+       coalesce(session.model, ''),
+       coalesce(session.agent, '')
+from session left join project on session.project_id = project.id
+where session.time_archived is null
+  and (session.parent_id is null or session.parent_id = '')
+order by session.time_updated desc
+limit 10000
+"""
+                let rows = scan_query_sqlite(database, query, 6u64)
+                for ri in 0..rows.len() {
+                    if rows[ri].len() < 4u64 { continue }
+                    let session_id = rows[ri][0].clone()
+                    let title_opt = clean_title(rows[ri][1])
+                    let title = title_opt ?? "OpenCode session ${value_prefix8(session_id)}"
+                    let cwd: Option<str> = .None
+                    if !rows[ri][2].is_empty() { cwd = .Some(rows[ri][2].clone()) }
+                    let updated = parse_timestamp(rows[ri][3])
+                    let model: Option<str> = .None
+                    if rows[ri].len() > 4u64 && !rows[ri][4].is_empty() { model = .Some(rows[ri][4].clone()) }
+                    let agent: Option<str> = .None
+                    if rows[ri].len() > 5u64 && !rows[ri][5].is_empty() { agent = .Some(rows[ri][5].clone()) }
+                    let detail_text = "OpenCode SQLite session"
+                    if agent is .Some(agent_name) { detail_text = "Agent: ${agent_name}" }
+                    let command = make_command(executable, ["--session", session_id.clone()], cwd)
+                    let id = make_session_id(AgentProvider.OpenCode, session_id, database)
+                    sessions.push(AgentSession {
+                        id,
+                        provider: AgentProvider.OpenCode,
+                        session_id,
+                        title,
+                        working_directory: cwd,
+                        source_path: database.clone(),
+                        last_updated: updated,
+                        model,
+                        detail: .Some(detail_text),
+                        resume_command: .Some(command),
+                        source_mtime_ns: stamp.mtime_ns,
+                        source_size: stamp.size,
+                    })
+                }
+                any_changed = true
+            }
+        }
+        .None => {
+            if cached_db.len() > 0u64 {
+                any_changed = true
+            }
+        }
+    }
+
+    let cached_json_by_path = build_cache_index(cached_json.view_of())
+    let reused_json: u64 = 0u64
+    let storage = path_join(home, ".local/share/opencode/storage/session")
+    let files = scan_recent_files(
+        storage,
+        [".json"],
+        scan_maximum_sessions_per_provider,
+        3u64,
+        [],
+        [],
+        [],
+    )
+    for fi in 0..files.len() {
+        let file = files[fi]
+        if file.size == 0u64 { continue }
+
+        if cached_json_by_path.lookup(file.path) is .Some(ci) {
+            let cs = cached_json[ci]
+            if cs.source_mtime_ns == file.mtime_ns && cs.source_size == file.size {
+                sessions.push(cs.clone())
+                reused_json += 1u64
+                continue
+            }
+        }
+
+        match scan_json_dictionary(file.path) {
+            .Some(object) => {
+                if scan_has_session_parent(object) { continue }
+                let session_id = file_stem(file.name)
+                if json_str(object, "id") is .Some(value) { session_id = value }
+                let title = scan_clean_string(json_str(object, "title")) ?? "OpenCode session ${value_prefix8(session_id)}"
+                let cwd = json_str(object, "directory")
+                let updated: Option<std.time.Timestamp> = scan_timestamp_or_none(file.mtime_ns)
+                match object.get_view("time") {
+                    .Some(time) => {
+                        if time.is_object() {
+                            if time.get_view("updated") is .Some(upd) {
+                                if upd.is_str() || upd.is_number() {
+                                    if parse_timestamp_value(upd.to_owned()) is .Some(stamp) {
+                                        updated = .Some(stamp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                let command = make_command(executable, ["--session", session_id.clone()], cwd)
+                let id = make_session_id(AgentProvider.OpenCode, session_id, file.path)
+                sessions.push(AgentSession {
+                    id,
+                    provider: AgentProvider.OpenCode,
+                    session_id,
+                    title,
+                    working_directory: cwd,
+                    source_path: file.path.clone(),
+                    last_updated: updated,
+                    detail: .Some("OpenCode storage JSON"),
+                    resume_command: .Some(command),
+                    source_mtime_ns: file.mtime_ns,
+                    source_size: file.size,
+                })
+                any_changed = true
+            }
+            .None => {}
+        }
+    }
+
+    if reused_json != cached_json.len() {
+        any_changed = true
+    }
+
+    ProviderScanOutcome {
+        sessions,
+        changed: any_changed,
+        watermark: new_watermark,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codex
+// ---------------------------------------------------------------------------
+
+fn scan_codex_incremental(
+    home: str,
+    executable: str,
+    cached_count: u64,
+    cached_db_watermark: Option<FileStamp>,
+) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let database = path_join(home, ".codex/state_5.sqlite")
+    let stamp = match scan_sqlite_stamp(database) {
+        .Some(s) => s,
+        .None => {
+            return ProviderScanOutcome {
+                sessions: Vec.new<AgentSession>(),
+                changed: cached_count > 0u64,
+                reused_all: false,
+                watermark: .None,
+            }
+        }
+    }
+
+    if cached_db_watermark is .Some(prev) {
+        if prev == stamp && cached_count > 0u64 {
+            return ProviderScanOutcome {
+                sessions: Vec.new<AgentSession>(),
+                changed: false,
+                reused_all: true,
+                watermark: .Some(stamp),
+            }
+        }
+    }
+
+    let primary_query = """
+select id,
+       replace(replace(replace(coalesce(nullif(title, ''), nullif(first_user_message, ''), nullif(preview, ''), id), char(9), ' '), char(10), ' '), char(13), ' '),
+       replace(replace(replace(cwd, char(9), ' '), char(10), ' '), char(13), ' '),
+       coalesce(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000),
+       coalesce(model, ''),
+       coalesce(rollout_path, '')
+from threads
+where archived = 0
+order by coalesce(updated_at_ms, updated_at * 1000, created_at_ms, created_at * 1000) desc
+limit 10000
+"""
+    let rows = scan_query_sqlite(database, primary_query, 6u64)
+    if rows.len() == 0u64 {
+        let fallback_query = """
+select id,
+       replace(replace(replace(coalesce(nullif(title, ''), id), char(9), ' '), char(10), ' '), char(13), ' '),
+       replace(replace(replace(cwd, char(9), ' '), char(10), ' '), char(13), ' '),
+       coalesce(updated_at * 1000, created_at * 1000),
+       coalesce(model_provider, ''),
+       coalesce(rollout_path, '')
+from threads
+where archived = 0
+order by updated_at desc
+limit 10000
+"""
+        rows = scan_query_sqlite(database, fallback_query, 6u64)
+    }
+
+    let sessions = Vec.with_capacity<AgentSession>(rows.len())
+    for ri in 0..rows.len() {
+        if rows[ri].len() < 4u64 { continue }
+        let session_id = rows[ri][0].clone()
+        let title_opt = clean_title(rows[ri][1])
+        let title = match title_opt {
+            .Some(t) => if t == session_id { "Codex session ${value_prefix8(session_id)}" } else { t }
+            .None => "Codex session ${value_prefix8(session_id)}"
+        }
+        let cwd: Option<str> = .None
+        if !rows[ri][2].is_empty() { cwd = .Some(rows[ri][2].clone()) }
+        let updated = parse_timestamp(rows[ri][3])
+        let model: Option<str> = .None
+        if rows[ri].len() > 4u64 && !rows[ri][4].is_empty() { model = .Some(rows[ri][4].clone()) }
+        let source_path = if rows[ri].len() > 5u64 && !rows[ri][5].is_empty() {
+            rows[ri][5].clone()
+        } else {
+            database.clone()
+        }
+        let command = make_command(executable, ["resume", session_id.clone()], cwd)
+        let id = make_session_id(AgentProvider.Codex, session_id, source_path)
+        sessions.push(AgentSession {
+            id,
+            provider: AgentProvider.Codex,
+            session_id,
+            title,
+            working_directory: cwd,
+            source_path,
+            last_updated: updated,
+            model,
+            detail: .Some("Codex SQLite thread"),
+            resume_command: .Some(command),
+            source_mtime_ns: stamp.mtime_ns,
+            source_size: stamp.size,
+        })
+    }
+
+    ProviderScanOutcome {
+        sessions,
+        changed: true,
+        watermark: .Some(stamp),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command Code
+// ---------------------------------------------------------------------------
+
+struct CommandCodeExtracted {
+    session_id: str
+    title_opt: Option<str>
+    cwd: Option<str>
+    updated: Option<std.time.Timestamp>
+    message_count: i64
+    git_branch: Option<str>
+}
+
+fn extract_command_code_fields(
+    objects: [std.json.Value],
+    initial_session_id: str,
+    file_mtime_ns: i64,
+) -> CommandCodeExtracted {
+    let session_id = initial_session_id.clone()
+    let title_opt: Option<str> = .None
+    let updated: Option<std.time.Timestamp> = scan_timestamp_or_none(file_mtime_ns)
+    let message_count: i64 = 0i64
+    let git_branch: Option<str> = .None
+    let cwd: Option<str> = .None
+
+    for oi in 0..objects.len() {
+        let object = objects[oi]
+        if json_str(object, "sessionId") is .Some(value) { session_id = value }
+        if title_opt.is_none() {
+            if scan_title_from_object(object) is .Some(value) { title_opt = .Some(value) }
+        }
+        updated = scan_max_date(updated, json_date(object, "timestamp"))
+        if git_branch.is_none() {
+            if json_str(object, "gitBranch") is .Some(value) { git_branch = .Some(value) }
+        }
+        if cwd.is_none() {
+            if json_str(object, "cwd") is .Some(value) { cwd = .Some(value) }
+        }
+        if scan_str_equals(object, "role", "user") || scan_str_equals(object, "role", "assistant") {
+            message_count += 1i64
+        }
+    }
+
+    CommandCodeExtracted {
+        session_id,
+        title_opt,
+        cwd,
+        updated,
+        message_count,
+        git_branch,
+    }
+}
+
+fn scan_command_code_incremental(
+    home: str,
+    executable: str,
+    cached: Vec<AgentSession>,
+) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let sessions = Vec.with_capacity<AgentSession>(cached.len())
+    let cached_by_path = build_cache_index(cached.view_of())
+    let any_changed = false
+    let reused_count: u64 = 0u64
+
+    let root = path_join(home, ".commandcode/projects")
+    let files = scan_recent_files(
+        root,
+        [".jsonl"],
+        scan_maximum_sessions_per_provider,
+        2u64,
+        [],
+        [],
+        [".checkpoints.jsonl"],
+    )
+    for fi in 0..files.len() {
+        let file = files[fi]
+        if ends_with_ignore_ascii_case(file.name, ".checkpoints.jsonl") { continue }
+        if file.size == 0u64 { continue }
+
+        if cached_by_path.lookup(file.path) is .Some(ci) {
+            let cs = cached[ci]
+            if cs.source_mtime_ns == file.mtime_ns && cs.source_size == file.size {
+                sessions.push(cs.clone())
+                reused_count += 1u64
+                continue
+            }
+        }
+
+        let stem = file_stem(file.name)
+        let head = scan_json_lines_head(file.path, 80u64, scan_head_initial_bytes)
+        let mtime_ns = if head.mtime_ns > 0i64 { head.mtime_ns } else { file.mtime_ns }
+        let file_size = if head.file_size > 0u64 { head.file_size } else { file.size }
+        let ext = extract_command_code_fields(head.objects.view_of(), stem, mtime_ns)
+        let obj_count = head.objects.len()
+
+        if (ext.title_opt.is_none() || ext.cwd.is_none()) && file_size > scan_head_initial_bytes {
+            let head2 = scan_json_lines_head(file.path, 80u64, scan_head_fallback_bytes)
+            if head2.mtime_ns > 0i64 { mtime_ns = head2.mtime_ns }
+            if head2.file_size > 0u64 { file_size = head2.file_size }
+            obj_count = head2.objects.len()
+            ext = extract_command_code_fields(head2.objects.view_of(), stem, mtime_ns)
+        }
+
+        if obj_count == 0u64 { continue }
+
+        let working_directory = ext.cwd
+        if working_directory.is_none() {
+            working_directory = scan_command_code_working_directory(file.path, root)
+        }
+
+        let detail_text = "Command Code project session"
+        if ext.git_branch is .Some(branch) {
+            if !branch.is_empty() && branch != "-" {
+                detail_text = "Branch: ${branch}"
+            }
+        }
+
+        let title = ext.title_opt ?? "Command Code session ${value_prefix8(ext.session_id)}"
+        let command = make_command(executable, ["--resume", ext.session_id.clone()], working_directory)
+        let id = make_session_id(AgentProvider.CommandCode, ext.session_id, file.path)
+        sessions.push(AgentSession {
+            id,
+            provider: AgentProvider.CommandCode,
+            session_id: ext.session_id,
+            title,
+            working_directory,
+            source_path: file.path.clone(),
+            last_updated: ext.updated,
+            message_count: scan_optional_count(ext.message_count),
+            detail: .Some(detail_text),
+            resume_command: .Some(command),
+            source_mtime_ns: mtime_ns,
+            source_size: file_size,
+        })
+        any_changed = true
+    }
+
+    if reused_count != cached.len() || sessions.len() != cached.len() {
+        any_changed = true
+    }
+
+    ProviderScanOutcome {
+        sessions,
+        changed: any_changed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grok
+// ---------------------------------------------------------------------------
+
+fn scan_grok_incremental(
+    home: str,
+    executable: str,
+    cached: Vec<AgentSession>,
+) -> ProviderScanOutcome needs { std.sys.Fs } {
+    let sessions = Vec.with_capacity<AgentSession>(cached.len())
+    let cached_by_path = build_cache_index(cached.view_of())
+    let any_changed = false
+    let reused_count: u64 = 0u64
+
+    let root = path_join(home, ".grok/sessions")
+    let root_entries = match try { std.sys.Fs.list(root)? } {
+        .Ok(v) => v,
+        .Err(_) => {
+            return ProviderScanOutcome {
+                sessions,
+                changed: cached.len() > 0u64,
+            }
+        }
+    }
+
+    for pi in 0..root_entries.len() {
+        let p_entry = root_entries[pi]
+        if p_entry.hidden || p_entry.name.starts_with(".") { continue }
+        if p_entry.kind != std.sys.FileKind.Dir { continue }
+
+        let project_dir = path_join(root, p_entry.name)
+        let session_entries = match try { std.sys.Fs.list(project_dir)? } {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+
+        for si in 0..session_entries.len() {
+            let s_entry = session_entries[si]
+            if s_entry.hidden || s_entry.name.starts_with(".") { continue }
+            if s_entry.kind != std.sys.FileKind.Dir { continue }
+
+            let session_dir = path_join(project_dir, s_entry.name)
+            let summary_path = path_join(session_dir, "summary.json")
+            let st = match scan_stat(summary_path) {
+                .Some(s) => s,
+                .None => continue,
+            }
+            if st.size == 0u64 { continue }
+
+            if cached_by_path.lookup(session_dir) is .Some(ci) {
+                let cs = cached[ci]
+                if cs.source_mtime_ns == st.mtime_ns && cs.source_size == st.size {
+                    sessions.push(cs.clone())
+                    reused_count += 1u64
+                    continue
+                }
+            }
+
+            match scan_json_dictionary(summary_path) {
+                .Some(summary) => {
+                    let session_id = s_entry.name.clone()
+                    let cwd: Option<str> = .None
+                    match summary.get_view("info") {
+                        .Some(info) => {
+                            if info.is_object() {
+                                if info.get_view("id") is .Some(id_v) {
+                                    if id_v.is_str() || id_v.is_number() {
+                                        if value_as_str(id_v.to_owned()) is .Some(value) {
+                                            session_id = value
+                                        }
+                                    }
+                                }
+                                if info.get_view("cwd") is .Some(cwd_v) {
+                                    if cwd_v.is_str() || cwd_v.is_number() {
+                                        if value_as_str(cwd_v.to_owned()) is .Some(value) {
+                                            cwd = .Some(value)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    if cwd.is_none() {
+                        cwd = .Some(percent_decode(p_entry.name))
+                    }
+
+                    let title_opt: Option<str> = scan_clean_string(json_str(summary, "session_summary"))
+                    let updated: Option<std.time.Timestamp> = json_date(summary, "updated_at")
+                    if updated.is_none() { updated = json_date(summary, "last_active_at") }
+                    if updated.is_none() { updated = scan_timestamp_or_none(st.mtime_ns) }
+
+                    let message_count: Option<i64> = json_int(summary, "num_chat_messages")
+                    if message_count.is_none() { message_count = json_int(summary, "num_messages") }
+                    let model = json_str(summary, "current_model_id")
+
+                    if title_opt.is_none() {
+                        title_opt = scan_first_conversation_title(path_join(session_dir, "chat_history.jsonl"))
+                    }
+                    let title = title_opt ?? "Grok session ${value_prefix8(session_id)}"
+                    let command = make_command(executable, ["--resume", session_id.clone()], cwd)
+                    let id = make_session_id(AgentProvider.Grok, session_id, session_dir)
+                    sessions.push(AgentSession {
+                        id,
+                        provider: AgentProvider.Grok,
+                        session_id,
+                        title,
+                        working_directory: cwd,
+                        source_path: session_dir,
+                        last_updated: updated,
+                        message_count,
+                        model,
+                        detail: .Some("Grok per-session directory"),
+                        resume_command: .Some(command),
+                        source_mtime_ns: st.mtime_ns,
+                        source_size: st.size,
+                    })
+                    any_changed = true
+                }
+                .None => {}
+            }
+        }
+    }
+
+    if reused_count != cached.len() || sessions.len() != cached.len() {
+        any_changed = true
+    }
+
+    ProviderScanOutcome {
+        sessions,
+        changed: any_changed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deduplication and ordering
+// ---------------------------------------------------------------------------
+
+fn scan_is_generic_title(title: str, session_id: str) -> bool {
+    let needle = "session ${value_prefix8(session_id)}"
+    ascii_lower(title).contains(ascii_lower(needle))
+}
+
+fn scan_is_better(candidate: AgentSession, existing: AgentSession) -> bool {
+    let candidate_generic = scan_is_generic_title(candidate.title, candidate.session_id)
+    let existing_generic = scan_is_generic_title(existing.title, existing.session_id)
+    if !candidate_generic && existing_generic { return true }
+    if candidate_generic && !existing_generic { return false }
+
+    if candidate.last_updated is .Some(candidate_date) {
+        if existing.last_updated is .Some(existing_date) {
+            return candidate_date.ns > existing_date.ns
+        }
+        return true
+    }
+    false
+}
+
+fn scan_deduplicate(move sessions: Vec<AgentSession>) -> Vec<AgentSession> {
+    let n = sessions.len()
+    let rev = Vec.with_capacity<AgentSession>(n)
+    loop {
+        let item: Option<AgentSession> = try {
+            Option<AgentSession>.Some(sessions.pop()?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        match item {
+            .Some(s) => rev.push(move s),
+            .None => break,
+        }
+    }
+
+    let out = Vec.with_capacity<AgentSession>(n)
+    let index_by_key = Map.new<str, u64>()
+    loop {
+        let item: Option<AgentSession> = try {
+            Option<AgentSession>.Some(rev.pop()?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        match item {
+            .Some(session) => {
+                let key = "${session.provider.raw_value()}|${session.session_id}"
+                if index_by_key.lookup(key) is .Some(existing_index) {
+                    if scan_is_better(session, out[existing_index]) {
+                        out[existing_index] = move session
+                    }
+                } else {
+                    let new_index = out.len()
+                    out.push(move session)
+                    index_by_key.insert(move key, new_index)
+                }
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+fn scan_cmp_ascii_lower(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        let ca = ab[i]
+        let cb = bb[i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la < lb { return std.Ordering.Less }
+        if la > lb { return std.Ordering.Greater }
+    }
+    if ab.len() < bb.len() { std.Ordering.Less }
+    else if ab.len() > bb.len() { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+fn scan_sort_sessions(move sessions: Vec<AgentSession>) -> Vec<AgentSession> {
+    sessions.sort_by(|left: AgentSession, right: AgentSession| -> std.Ordering {
+        if left.last_updated is .Some(left_date) {
+            if right.last_updated is .Some(right_date) {
+                if left_date.ns > right_date.ns { return std.Ordering.Less }
+                if left_date.ns < right_date.ns { return std.Ordering.Greater }
+                return std.Ordering.Equal
+            }
+            return std.Ordering.Less
+        }
+        if right.last_updated is .Some(_) { return std.Ordering.Greater }
+        scan_cmp_ascii_lower(left.title, right.title)
+    })
+    sessions
+}

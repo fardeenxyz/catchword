@@ -1,0 +1,151 @@
+namespace sessionfinder
+
+priv const NS: i64 = 1_000_000_000i64
+priv const DAY_S: i64 = 86_400i64
+
+priv fn at_utc(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64 {
+    (civil_days(year, month, day) * DAY_S + hour * 3600i64 + minute * 60i64) * NS
+}
+
+priv fn group_of(ns: i64, now_ns: i64, tz_offset_s: i64) -> SessionGroup {
+    session_group(.Some(std.time.Timestamp { ns }), now_ns, tz_offset_s)
+}
+
+test "session groups split today and yesterday at local midnight" {
+    // 01:30 on 10 March in UTC+5:30 is 20:00 on 9 March in UTC.
+    let tz = 19_800i64
+    let now = at_utc(2026i64, 3i64, 9i64, 20i64, 0i64)
+    assert group_of(at_utc(2026i64, 3i64, 9i64, 19i64, 0i64), now, tz) == SessionGroup.Today
+    assert group_of(at_utc(2026i64, 3i64, 9i64, 18i64, 30i64), now, tz) == SessionGroup.Today
+    assert group_of(at_utc(2026i64, 3i64, 9i64, 18i64, 29i64), now, tz) == SessionGroup.Yesterday
+    assert group_of(at_utc(2026i64, 3i64, 8i64, 18i64, 30i64), now, tz) == SessionGroup.Yesterday
+    assert group_of(at_utc(2026i64, 3i64, 8i64, 18i64, 29i64), now, tz) == SessionGroup.Previous7
+    // The same instants in UTC all fall on 9 March, except the last two.
+    assert group_of(at_utc(2026i64, 3i64, 9i64, 18i64, 29i64), now, 0i64) == SessionGroup.Today
+    assert group_of(at_utc(2026i64, 3i64, 8i64, 18i64, 29i64), now, 0i64) == SessionGroup.Yesterday
+}
+
+test "session groups work west of UTC and for a clock that runs ahead" {
+    // 22:00 on 31 December in UTC-8 is 06:00 on 1 January in UTC.
+    let tz = -28_800i64
+    let now = at_utc(2027i64, 1i64, 1i64, 6i64, 0i64)
+    assert group_of(at_utc(2026i64, 12i64, 31i64, 8i64, 0i64), now, tz) == SessionGroup.Today
+    assert group_of(at_utc(2026i64, 12i64, 31i64, 7i64, 59i64), now, tz) == SessionGroup.Yesterday
+    assert group_of(now + 3600i64 * NS, now, tz) == SessionGroup.Today
+    assert group_of(now + 2i64 * DAY_S * NS, now, tz) == SessionGroup.Today
+}
+
+test "session groups change after 7 and after 30 calendar days" {
+    let now = at_utc(2026i64, 12i64, 31i64, 12i64, 0i64)
+    assert group_of(at_utc(2026i64, 12i64, 29i64, 23i64, 59i64), now, 0i64) == SessionGroup.Previous7
+    assert group_of(at_utc(2026i64, 12i64, 24i64, 0i64, 0i64), now, 0i64) == SessionGroup.Previous7
+    assert group_of(at_utc(2026i64, 12i64, 23i64, 23i64, 59i64), now, 0i64) == SessionGroup.Previous30
+    assert group_of(at_utc(2026i64, 12i64, 1i64, 0i64, 0i64), now, 0i64) == SessionGroup.Previous30
+    let older = group_of(at_utc(2026i64, 11i64, 30i64, 23i64, 59i64), now, 0i64)
+    assert older.label() == "November 2026"
+}
+
+test "session month groups use the local month and year" {
+    let now = at_utc(2026i64, 6i64, 15i64, 12i64, 0i64)
+    let late = at_utc(2025i64, 12i64, 31i64, 20i64, 0i64)
+    assert group_of(late, now, 0i64).label() == "December 2025"
+    assert group_of(late, now, 19_800i64).label() == "January 2026"
+    let a = group_of(at_utc(2025i64, 10i64, 2i64, 0i64, 0i64), now, 0i64)
+    let b = group_of(at_utc(2025i64, 10i64, 30i64, 0i64, 0i64), now, 0i64)
+    let c = group_of(at_utc(2024i64, 10i64, 30i64, 0i64, 0i64), now, 0i64)
+    assert a == b
+    assert a != c
+}
+
+test "session groups name every heading" {
+    assert session_group(.None, NS, 0i64) == SessionGroup.NoDate
+    assert SessionGroup.NoDate.label() == "No date"
+    assert SessionGroup.Today.label() == "Today"
+    assert SessionGroup.Yesterday.label() == "Yesterday"
+    assert SessionGroup.Previous7.label() == "Previous 7 days"
+    assert SessionGroup.Previous30.label() == "Previous 30 days"
+}
+
+test "search hint carries the session count" {
+    assert group_thousands(0u64) == "0"
+    assert group_thousands(999u64) == "999"
+    assert group_thousands(1000u64) == "1,000"
+    assert group_thousands(12_345u64) == "12,345"
+    assert group_thousands(1_234_567u64) == "1,234,567"
+    assert search_hint(0u64, .None, 0u64) == "Search sessions"
+    assert search_hint(1u64, .None, 0u64) == "Search 1 session"
+    assert search_hint(1259u64, .None, 0u64) == "Search 1,259 sessions"
+    assert search_hint(1259u64, .Some(AgentProvider.Claude), 312u64) == "Search 312 Claude Code sessions"
+    assert search_hint(1259u64, .Some(AgentProvider.Grok), 1u64) == "Search 1 Grok session"
+    assert search_hint(1259u64, .Some(AgentProvider.Grok), 0u64) == "Search Grok sessions"
+}
+
+test "snippet window starts near the first match" {
+    let tokens = query_tokens("Queue FLUSH")
+    let far = snippet_window(" ... we read the logs from the previous run and everything before the Flush was fine but the queue was not ... ", tokens)
+    assert far.text == "…everything before the Flush was fine but the queue was not…"
+    assert far.text[far.hit_from..far.hit_to] == "Flush"
+
+    let near = snippet_window("a\n  queue  of\twork", tokens)
+    assert near.text == "a queue of work"
+    assert near.text[near.hit_from..near.hit_to] == "queue"
+
+    let none = snippet_window("nothing here", tokens)
+    assert none.text == "nothing here"
+    assert none.hit_from == none.hit_to
+
+    let edge = snippet_window("queue", tokens)
+    assert edge.text[edge.hit_from..edge.hit_to] == "queue"
+    assert snippet_window("", tokens).text == ""
+    assert snippet_window("plain", []).text == "plain"
+}
+
+test "snippet window cuts on character boundaries" {
+    let tokens = query_tokens("queue")
+    let wide = snippet_window("漢字のタイトルがとても長い場合にどう切れるかを確認するqueue終わり", tokens)
+    assert wide.text.starts_with("…")
+    assert wide.text[wide.hit_from..wide.hit_to] == "queue"
+    assert wide.text.ends_with("終わり")
+}
+
+priv fn listed(now: i64, ages_h: [i64]) -> AppState {
+    let s = AppState { now_ns: now, ghostty_available: true, win_h: 900.0 }
+    let sessions = Vec.new<AgentSession>()
+    for i in 0..ages_h.len() {
+        let one = AgentSession.new(AgentProvider.Codex, "id${i}", "Title ${i}", "/tmp/${i}.jsonl")
+        if ages_h[i] >= 0i64 { one.last_updated = .Some(std.time.Timestamp { ns: now - ages_h[i] * 3600i64 * NS }) }
+        sessions.push(move one)
+    }
+    bootstrap_state(mut s, move sessions)
+    s
+}
+
+test "sidebar row heights include the heading a row starts with" {
+    let now = at_utc(2026i64, 12i64, 31i64, 12i64, 0i64)
+    let s = listed(now, [1i64, 2i64, 24i64, -1i64])
+    assert group_heading(s, 0u64) == .Some(SessionGroup.Today)
+    assert group_heading(s, 1u64) == .None
+    assert group_heading(s, 2u64) == .Some(SessionGroup.Yesterday)
+    assert group_heading(s, 3u64) == .Some(SessionGroup.NoDate)
+    assert sidebar_row_height(s, 0u64, false) == 70.0
+    assert sidebar_row_height(s, 1u64, false) == 48.0
+    assert sidebar_row_height(s, 2u64, false) == 82.0
+    assert sidebar_row_height(s, 3u64, false) == 92.0
+    s.snippets.insert(s.sessions[1u64].id.clone(), "text")
+    assert sidebar_row_height(s, 0u64, true) == 48.0
+    assert sidebar_row_height(s, 1u64, true) == 80.0
+}
+
+test "sidebar list height leaves room for the notice" {
+    let s = listed(at_utc(2026i64, 12i64, 31i64, 12i64, 0i64), [1i64])
+    assert sidebar_list_height(s) == 788.0
+    s.ghostty_available = false
+    assert sidebar_list_height(s) == 751.0
+    s.ghostty_available = true
+    s.indexed_total = 10u64
+    assert sidebar_list_height(s) == 788.0
+    s.query = "x"
+    assert sidebar_list_height(s) == 751.0
+    s.win_h = 100.0
+    assert sidebar_list_height(s) == 200.0
+}

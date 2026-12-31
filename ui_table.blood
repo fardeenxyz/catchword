@@ -1,0 +1,194 @@
+namespace sessionfinder
+
+// Markdown tables. The loader hands one over as the raw lines of a paragraph, so it is
+// found, split into cells and set in columns here. Hairlines between rows, no frame.
+
+priv const TABLE_GAP_PT: f32 = 24.0
+priv const TABLE_ROW_PAD_PT: f32 = 7.0
+priv const TABLE_COL_MIN_PT: f32 = 56.0
+
+@derive(Copy, Eq, Show)
+enum CellAlign { Start, Center, End }
+
+struct MdTable {
+    // The table's lines within the paragraph.
+    start: u64
+    end: u64
+    cols: u64
+    align: Vec<CellAlign> = []
+    // Row by row, heading first.
+    cells: Vec<str> = []
+}
+
+fn text_line_end(text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let i = from
+    while i < b.len() && b[i] != '\n' { i += 1u64 }
+    i
+}
+
+// "|---|:--:|" and the like.
+priv fn is_table_rule(line: str) -> bool {
+    let b: [u8] = line
+    let bars: u64 = 0u64
+    let dashes: u64 = 0u64
+    for i in 0u64..b.len() {
+        match b[i] {
+            '|' => bars += 1u64
+            '-' => dashes += 1u64
+            ':' | ' ' | '\t' | '\r' => {}
+            _ => return false
+        }
+    }
+    bars > 0u64 && dashes > 0u64
+}
+
+// Cells of one line. A bar splits cells unless it is escaped, as GitHub does it.
+fn table_cells(line: str) -> Vec<str> {
+    let row = std.text.trim(line)
+    let b: [u8] = row
+    let out = Vec.new<str>()
+    let from: u64 = if b.len() > 0u64 && b[0u64] == '|' { 1u64 } else { 0u64 }
+    let i = from
+    while i < b.len() {
+        if b[i] == '\\' && i + 1u64 < b.len() { i += 2u64; continue }
+        if b[i] == '|' {
+            out.push(std.text.trim(row[from..i]).replace("\\|", "|"))
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    if from < b.len() { out.push(std.text.trim(row[from..]).replace("\\|", "|")) }
+    out
+}
+
+priv fn cell_align(rule: str) -> CellAlign {
+    let left = rule.starts_with(":")
+    let right = rule.ends_with(":")
+    if left && right { .Center } else if right { .End } else { .Start }
+}
+
+// The first table at or after `from`: a line of cells, a rule with as many, then rows
+// up to the first line that does not start with a bar.
+fn next_table(text: str, from: u64) -> Option<MdTable> {
+    let at = from
+    while at < text.len() {
+        let end = text_line_end(text, at)
+        let head: view str = text[at..end]
+        if end < text.len() && head.contains("|") {
+            let rule_end = text_line_end(text, end + 1u64)
+            let rule: view str = text[end + 1u64..rule_end]
+            if is_table_rule(rule) {
+                let cells = table_cells(head)
+                let rules = table_cells(rule)
+                let cols = cells.len()
+                if cols > 0u64 && rules.len() == cols {
+                    let t = MdTable { start: at, end: rule_end, cols, cells: move cells }
+                    for r in rules { t.align.push(cell_align(r)) }
+                    let next = rule_end + 1u64
+                    while next < text.len() {
+                        let e = text_line_end(text, next)
+                        let line: view str = text[next..e]
+                        if !std.text.trim(line).starts_with("|") { break }
+                        let row = table_cells(line)
+                        for c in 0u64..cols { t.cells.push(if c < row.len() { row[c].clone() } else { "" }) }
+                        t.end = e
+                        next = e + 1u64
+                    }
+                    return .Some(t)
+                }
+            }
+        }
+        at = end + 1u64
+    }
+    .None
+}
+
+fn has_table(text: str) -> bool {
+    text.contains("|") && text.contains("-|") && next_table(text, 0u64) is .Some(_)
+}
+
+// Column widths for a line of `room`: columns that need less than an even share keep
+// what they need, and the rest divide what is left.
+fn table_widths(want: [f32], room: f32) -> Vec<f32> {
+    let n = want.len()
+    let out = want.to_vec()
+    let total: f32 = 0.0
+    for w in want { total += w }
+    if total <= room { return out }
+    let fixed = Vec.filled<bool>(n, false)
+    let left = room
+    let open = n
+    loop {
+        if open == 0u64 { break }
+        let share = left / open.to_f32()
+        let changed = false
+        for i in 0u64..n {
+            if !fixed[i] && want[i] <= share {
+                fixed[i] = true
+                left -= want[i]
+                open -= 1u64
+                changed = true
+            }
+        }
+        if !changed {
+            for i in 0u64..n {
+                if !fixed[i] { out[i] = std.num.max<f32>(std.f32.floor(share), TABLE_COL_MIN_PT) }
+            }
+            break
+        }
+    }
+    out
+}
+
+fn draw_table(mut v: ui.View<Msg>, key: str, t: MdTable, w: f32, cs: ChatStyles, mut runs: u64) {
+    let want = Vec.filled<f32>(t.cols, 0.0)
+    let natural = Vec.with_capacity<f32>(t.cells.len())
+    for i in 0u64..t.cells.len() {
+        let ty: view RichType = if i < t.cols { cs.head_2 } else { cs.read }
+        let cw = cell_width(mut v, t.cells[i], w, ty)
+        natural.push(cw)
+        want[i % t.cols] = std.num.max<f32>(want[i % t.cols], cw)
+    }
+    let gaps = TABLE_GAP_PT * (t.cols - 1u64).to_f32()
+    let widths = table_widths(want.view_of(), w - gaps)
+    let across = gaps
+    for cw in widths { across += cw }
+    let rows = t.cells.len() / t.cols
+    v.col(key, ui.Box { w: .Fixed { pt: across }, h: .Hug, pad: ui.Insets.xy(0.0, 4.0) }, { mut v =>
+        for r in 0u64..rows {
+            if r > 0u64 { v.rect("line-${r}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: cs.rule }) }
+            let pad = ui.Insets {
+                left: 0.0
+                top: if r == 0u64 { 0.0 } else { TABLE_ROW_PAD_PT }
+                right: 0.0
+                bottom: if r + 1u64 == rows { 0.0 } else { TABLE_ROW_PAD_PT }
+            }
+            v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: TABLE_GAP_PT, align: .Start, pad }, { mut v =>
+                for c in 0u64..t.cols {
+                    let i = r * t.cols + c
+                    let side: ui.Justify = match t.align[c] { .Start => .Start, .Center => .Center, .End => .End }
+                    v.row_ix(c, ui.Box { w: .Fixed { pt: widths[c] }, h: .Hug, justify: side }, { mut v =>
+                        let cw = std.num.min<f32>(natural[i], widths[c])
+                        if r == 0u64 {
+                            draw_prose(mut v, "t", t.cells[i], cw, cs.heading_2, cs.head_2, mut runs)
+                        } else {
+                            draw_prose(mut v, "t", t.cells[i], cw, cs.prose, cs.read, mut runs)
+                        }
+                    })
+                }
+            })
+        }
+    })
+}
+
+// What a cell takes on one line. Summed from single characters: measuring every cell
+// would fill the text cache on a long table.
+priv fn cell_width(mut v: ui.View<Msg>, text: str, most: f32, ty: RichType) -> f32 {
+    if text.is_empty() { return 1.0 }
+    if rich_candidate(text) {
+        let rt = rich_parse(text)
+        if rt.styled { return std.num.min<f32>(std.f32.ceil(rich_layout(mut v, rt, most, ty, .Rough).width) + 3.0, most) }
+    }
+    std.num.min<f32>(std.f32.ceil(sum_chars(mut v, text, ty.body)) + 3.0, most)
+}

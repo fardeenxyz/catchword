@@ -1,0 +1,185 @@
+namespace sessionfinder
+
+@derive(Copy, Eq, Show)
+pub enum GhosttyPlacement {
+    ExistingWindowNewTab
+    NewWindow
+}
+
+pub fn label(p: GhosttyPlacement) -> str {
+    match p {
+        GhosttyPlacement.ExistingWindowNewTab => "New Tab in Existing Window",
+        GhosttyPlacement.NewWindow => "New Window",
+    }
+}
+
+priv fn ghostty_placement_arg(p: GhosttyPlacement) -> str {
+    match p {
+        GhosttyPlacement.ExistingWindowNewTab => "tab",
+        GhosttyPlacement.NewWindow => "window",
+    }
+}
+
+priv fn ghostty_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return false }
+    exists
+}
+
+pub fn ghostty_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if ghostty_path_exists("/Applications/Ghostty.app") { return true }
+    let home = home_directory()
+    if home.is_empty() { return false }
+    ghostty_path_exists(path_join(home, "Applications/Ghostty.app"))
+}
+
+priv fn ghostty_terminal_command(command: str) -> str {
+    let wrapped = """
+${command}
+session_finder_exit_code=$$?
+if [ "$$session_finder_exit_code" -ne 0 ]; then
+  echo
+  echo "Session command exited with status $$session_finder_exit_code."
+  printf "Press Return to close..."
+  IFS= read -r session_finder_reply
+fi
+"""
+    make_command("/bin/zsh", ["-ilc", wrapped], .None)
+}
+
+priv fn ghostty_apple_script() -> str {
+    """
+on run argv
+  set placement to item 1 of argv
+  set terminalCommand to item 2 of argv
+  set workingDirectory to item 3 of argv
+
+  tell application id "com.mitchellh.ghostty"
+    if workingDirectory is "" then
+      set cfg to new surface configuration from {command:terminalCommand, wait after command:false}
+    else
+      set cfg to new surface configuration from {command:terminalCommand, initial working directory:workingDirectory, wait after command:false}
+    end if
+
+    if placement is "tab" then
+      if (count of windows) > 0 then
+        set targetWindow to front window
+        set createdTab to new tab in targetWindow with configuration cfg
+        select tab createdTab
+        activate window targetWindow
+      else
+        set createdWindow to new window with configuration cfg
+        activate window createdWindow
+      end if
+    else
+      set createdWindow to new window with configuration cfg
+      activate window createdWindow
+    end if
+    activate
+  end tell
+end run
+"""
+}
+
+priv fn ghostty_run_checked(cmd: std.sys.Command, fallback: str) -> Result<(), str> needs { std.sys.Process } {
+    let outcome: Result<(), str> = try {
+        let _ = std.sys.Process.run(cmd)?
+        let success: Result<(), str> = .Ok(())
+        success
+    } catch {
+        std.sys.Nonzero { output } => {
+            let message = std.text.trim(output.stderr)
+            if message.is_empty() {
+                let failure: Result<(), str> = .Err(fallback.clone())
+                failure
+            } else {
+                let failure: Result<(), str> = .Err(message)
+                failure
+            }
+        },
+        std.sys.IoError { .. } => {
+            let failure: Result<(), str> = .Err(fallback.clone())
+            failure
+        },
+    }
+    outcome
+}
+
+pub fn launch_in_ghostty(command: str, placement: GhosttyPlacement) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !ghostty_installed() {
+        return .Err("Ghostty.app was not found. Install Ghostty or move it to /Applications.")
+    }
+    let terminal_command = ghostty_terminal_command(command)
+    let script = ghostty_apple_script()
+    let cmd = std.sys.command("/usr/bin/osascript")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, ghostty_placement_arg(placement))
+    std.sys.arg(mut cmd, terminal_command)
+    std.sys.arg(mut cmd, "")
+    ghostty_run_checked(cmd, "Ghostty launch failed.")
+}
+
+pub fn reveal_in_finder(path: str) -> Result<(), str> needs { std.sys.Process } {
+    if path.is_empty() {
+        return .Err("No path to reveal in Finder.")
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "-R")
+    std.sys.arg(mut cmd, path)
+    ghostty_run_checked(cmd, "Finder reveal failed.")
+}
+
+pub fn copy_to_clipboard(text: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("/usr/bin/pbcopy")
+    let result: Result<(), str> = try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let bytes = std.bytes.of_str(text)
+        let wrote = try {
+            std.sys.PipeChild.write_all(mut child, bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            std.sys.PipeChild.abort(move child)
+            return .Err("Could not copy to clipboard.")
+        }
+        std.sys.PipeChild.close_stdin(mut child)
+        let out = try {
+            std.sys.PipeChild.close(move child)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("Could not copy to clipboard."),
+        }
+        let ok = match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+        if ok { .Ok(()) } else { .Err("Could not copy to clipboard.") }
+    } catch {
+        std.sys.IoError { .. } => {
+            let failure: Result<(), str> = .Err("Could not copy to clipboard.")
+            failure
+        },
+    }
+    result
+}
+
+test "ghostty placement labels" {
+    assert label(GhosttyPlacement.ExistingWindowNewTab) == "New Tab in Existing Window"
+    assert label(GhosttyPlacement.NewWindow) == "New Window"
+}
+
+test "ghostty terminal command wraps command in login zsh" {
+    let cmd = ghostty_terminal_command("cd '/tmp/dir' && 'claude' '--resume' 'abc'")
+    assert cmd.starts_with("'/bin/zsh' '-ilc'")
+    assert cmd.contains("session_finder_exit_code")
+    assert cmd.contains("Press Return to close...")
+}
+
+test "ghostty apple script targets Ghostty and both placements" {
+    let script = ghostty_apple_script()
+    assert script.contains("com.mitchellh.ghostty")
+    assert script.contains("new tab in")
+    assert script.contains("new window")
+}

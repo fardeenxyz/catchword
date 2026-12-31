@@ -1,0 +1,587 @@
+namespace sessionfinder
+
+// ---------------------------------------------------------------------------
+// Sidebar: search, provider filter, session list, footer line
+//
+// Every element spans the same column (SIDE_PAD_PT to SIDEBAR_W_PT - SIDE_PAD_PT)
+// and insets its content by CELL_PAD_PT, so fills share one pair of edges and
+// icons, text and times share another.
+// ---------------------------------------------------------------------------
+
+priv const SIDE_PAD_PT: f32 = 12.0
+priv const CELL_PAD_PT: f32 = 8.0
+priv const SEARCH_H_PT: f32 = CONTROL_ROW_H_PT
+priv const FILTER_H_PT: f32 = 28.0
+priv const LINE_TITLE_PT: f32 = 16.0
+priv const LINE_META_PT: f32 = 14.0
+priv const ROW_LOGO_PT: f32 = 16.0
+priv const ROW_PAD_Y_PT: f32 = 6.0
+priv const LINE_GAP_PT: f32 = 4.0
+priv const ROW_GAP_PT: f32 = 2.0
+priv const LIST_END_PT: f32 = 12.0
+priv const GROUP_GAP_PT: f32 = 16.0
+priv const GROUP_GAP_FIRST_PT: f32 = 4.0
+priv const NOTICE_H_PT: f32 = 36.0
+// Column width left for row text: 296 - 2 * 12 - 2 * 8 - 16 logo - 8 gap.
+priv const ROW_TEXT_W_PT: f32 = 232.0
+// Characters of context kept before a match, so the match lands on the first line.
+priv const SNIPPET_LEAD: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// Date groups
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+enum SessionGroup {
+    Today
+    Yesterday
+    Previous7
+    Previous30
+    Month { year: i64, month: std.time.Month }
+    NoDate
+}
+
+priv fn local_day(ns: i64, tz_offset_s: i64) -> i64 {
+    std.i64.div_floor(std.i64.div_floor(ns, 1_000_000_000i64) + tz_offset_s, 86_400i64)
+}
+
+// Calendar days in the user's time zone, not 24 hour spans. A clock that is
+// slightly ahead counts as today.
+fn session_group(at: Option<std.time.Timestamp>, now_ns: i64, tz_offset_s: i64) -> SessionGroup {
+    let .Some(ts) = at else { return SessionGroup.NoDate }
+    let days = local_day(now_ns, tz_offset_s) - local_day(ts.ns, tz_offset_s)
+    if days <= 0i64 { return SessionGroup.Today }
+    if days == 1i64 { return SessionGroup.Yesterday }
+    if days <= 7i64 { return SessionGroup.Previous7 }
+    if days <= 30i64 { return SessionGroup.Previous30 }
+    let date = std.time.at_offset(ts, tz_offset_s).date
+    SessionGroup.Month { year: date.year.to_i64(), month: date.month }
+}
+
+fn SessionGroup.label(g: SessionGroup) -> str {
+    match g {
+        SessionGroup.Today => "Today"
+        SessionGroup.Yesterday => "Yesterday"
+        SessionGroup.Previous7 => "Previous 7 days"
+        SessionGroup.Previous30 => "Previous 30 days"
+        SessionGroup.Month { year, month } => "${std.time.month_long(month)} ${year}"
+        SessionGroup.NoDate => "No date"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Copy
+// ---------------------------------------------------------------------------
+
+fn group_thousands(n: u64) -> str {
+    let digits = "${n}"
+    let len = digits.len()
+    if len <= 3u64 { return digits }
+    let out = ""
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+// The search placeholder doubles as the session count.
+fn search_hint(total: u64, filter: Option<AgentProvider>, filter_count: u64) -> str {
+    let count = if filter is .Some(_) { filter_count } else { total }
+    let name = match filter {
+        .Some(p) => "${p.display_name()} "
+        .None => ""
+    }
+    let noun = if count == 1u64 { "session" } else { "sessions" }
+    if count == 0u64 { "Search ${name}sessions" } else { "Search ${group_thousands(count)} ${name}${noun}" }
+}
+
+// ---------------------------------------------------------------------------
+// Search snippets
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+struct SnippetWindow {
+    text: str
+    hit_from: u64 = 0u64
+    hit_to: u64 = 0u64
+}
+
+// Flattens a raw snippet and starts it shortly before the first match. The index
+// keeps 80 characters of context in front, which would push the match out of the
+// two lines a row has.
+fn snippet_window(raw: str, tokens: [str]) -> SnippetWindow {
+    let flat = collapse_ws(raw)
+    let cut_head = flat.starts_with("... ")
+    let cut_tail = flat.len() > 8u64 && flat.ends_with(" ...")
+    let lo: u64 = if cut_head { 4u64 } else { 0u64 }
+    let hi = if cut_tail { flat.len() - 4u64 } else { flat.len() }
+    let body = flat[lo..hi].clone()
+    let lower = ascii_lower(body)
+
+    let hit: Option<(u64, u64)> = .None
+    for i in 0..tokens.len() {
+        let limit = if hit is .Some((from, _)) { from } else { lower.len() }
+        let end = std.num.min<u64>(lower.len(), limit + tokens[i].len())
+        if std.text.find_sub_in(lower, 0u64, end, tokens[i]) is .Some(at) {
+            hit = .Some((at, at + tokens[i].len()))
+        }
+    }
+
+    let start: u64 = 0u64
+    if hit is .Some((from, _)) && from > SNIPPET_LEAD {
+        start = std.text.floor_char_boundary(body, from - SNIPPET_LEAD)
+        if std.text.find_sub_in(body, start, from, " ") is .Some(space) { start = space + 1u64 }
+    }
+    let out = if cut_head || start > 0u64 { "…" } else { "" }
+    let shift = out.len()
+    out.push(body[start..])
+    if cut_tail { out.push("…") }
+    match hit {
+        .Some((from, to)) => SnippetWindow { text: out, hit_from: from - start + shift, hit_to: to - start + shift }
+        .None => SnippetWindow { text: out }
+    }
+}
+
+// Byte offset where the first line of `text` ends. Words are measured one by one,
+// so the engine's width cache serves every later frame.
+priv fn snippet_break(mut v: ui.View<Msg>, text: str) -> u64 {
+    let font = ty_meta()
+    let space_w = v.measure_text(" ", font)
+    let used: f32 = 0.0
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = std.text.find_sub_in(text, at, text.len(), " ") ?? text.len()
+        let w = v.measure_text(text[at..end], font)
+        if used + w > ROW_TEXT_W_PT - 1.0 {
+            if at > 0u64 { return at }
+            // One word wider than the line, usually a URL.
+            let share = (ROW_TEXT_W_PT - 8.0) / w
+            return std.text.floor_char_boundary(text, (end.to_f32() * share).to_u64())
+        }
+        used += w + space_w
+        at = if end < text.len() { end + 1u64 } else { end }
+    }
+    text.len()
+}
+
+priv fn draw_snippet_line(mut v: ui.View<Msg>, key: str, sn: SnippetWindow, from: u64, to: u64, rs: SidebarRowStyles) {
+    let h = ui.Sizing.Fixed { pt: LINE_META_PT }
+    let a = std.num.clamp<u64>(sn.hit_from, from, to)
+    let b = std.num.clamp<u64>(sn.hit_to, from, to)
+    if a >= b {
+        v.text_box(key, sn.text[from..to], .Fill, h, rs.snippet)
+        return
+    }
+    v.row(key, ui.Box { w: .Fill, h, gap: 0.0 }, |mut v| {
+        if a > from { v.text_box("a", sn.text[from..a], .Hug, h, rs.snippet) }
+        v.text_box("b", sn.text[a..b], .Hug, h, rs.snippet_hit)
+        if b < to { v.text_box("c", sn.text[b..to], .Fill, h, rs.snippet) }
+    })
+}
+
+priv fn draw_snippet(mut v: ui.View<Msg>, raw: str, tokens: [str], rs: SidebarRowStyles) {
+    let sn = snippet_window(raw, tokens)
+    let len = sn.text.len()
+    if len == 0u64 { return }
+    let cut = snippet_break(mut v, sn.text)
+    v.col("snippet", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        draw_snippet_line(mut v, "s1", sn, 0u64, cut, rs)
+        if cut < len { draw_snippet_line(mut v, "s2", sn, cut, len, rs) }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Search and refresh
+// ---------------------------------------------------------------------------
+
+// The spinner takes the button's slot, so the search field keeps its width.
+priv fn draw_refresh(state: AppState, mut v: ui.View<Msg>) {
+    if state.scanning {
+        v.row("sb-scan", ui.Box {
+            w: .Fixed { pt: 28.0 }
+            h: .Fixed { pt: 28.0 }
+            align: .Center
+            justify: .Center
+        }, |mut v| {
+            ui.kit.spinner(mut v, "spin", 14.0, tk_ink_3())
+        })
+        v.describe_label("Looking for sessions")
+    } else {
+        draw_icon_button(mut v, "sb-refresh", "arrow.clockwise", "Refresh sessions", false, Msg.Refresh)
+    }
+}
+
+priv fn draw_search_box(state: AppState, mut v: ui.View<Msg>) {
+    let empty = state.query.is_empty()
+    // The wrapper is the only surface. The kit fills an unset field background from its own
+    // theme, so all three states are cleared, and the focus ring goes round the wrapper.
+    let clear = ui.Color.clear()
+    let box_st = v.style(ui.Style {
+        bg: .Some(tk_raised())
+        radius: RADIUS_ROW_PT
+        focus_for: v.scope_id().child("search-box").child("search-field")
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(clear)
+        hover_bg: .Some(clear)
+        pressed_bg: .Some(clear)
+        color: .Some(if empty { tk_ink_3() } else { tk_ink() })
+        caret_ink: .Some(tk_ink())
+        font: ty_ui()
+        pad: ui.Insets { left: CELL_PAD_PT, top: 0.0, right: if empty { 4.0 } else { 0.0 }, bottom: 0.0 }
+    })
+    let icon_st = v.style(ui.Style {
+        color: .Some(tk_ink_3())
+        hover_color: .Some(tk_ink())
+        pressed_color: .Some(tk_ink())
+        inherit_hover: true
+    })
+    let hint = search_hint(state.sessions.len(), state.provider_filter, match state.provider_filter {
+        .Some(p) => state.counts[p.slot()]
+        .None => 0u64
+    })
+    v.row("search-box", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SEARCH_H_PT }
+        align: .Center
+        pad: ui.Insets { left: CELL_PAD_PT, top: 0.0, right: 0.0, bottom: 0.0 }
+        style: box_st
+    }, |mut v| {
+        // The spinner takes the magnifier's slot, so the field keeps its width.
+        v.row("lead", ui.Box {
+            w: .Fixed { pt: ROW_LOGO_PT }
+            h: .Fixed { pt: ROW_LOGO_PT }
+            align: .Center
+            justify: .Center
+        }, |mut v| {
+            if state.search_loading {
+                ui.kit.spinner(mut v, "spin", 12.0, tk_ink_3())
+            } else {
+                v.system_symbol("ic", "magnifyingglass", 16.0, 13.0, 1u8, ui.IconTint.Color { color: tk_ink_3() })
+            }
+        })
+        v.decorative()
+        v.field("search-field", hint, state.query, ui.FieldSpec {
+            w: .Fill
+            h: .Fixed { pt: SEARCH_H_PT }
+            style: field_st
+        }, |move value| Msg.QueryChanged { value: move value })
+        v.describe_label("Search sessions")
+        // Text starts at the left edge either way, so nothing on screen moves when this appears.
+        if !empty {
+            v.row("clear-btn", ui.Box {
+                w: .Fixed { pt: 28.0 }
+                h: .Fixed { pt: SEARCH_H_PT }
+                align: .Center
+                justify: .Center
+            }, |mut v| {
+                v.system_symbol_styled("ic", "xmark.circle.fill", 14.0, 13.0, 0u8, ui.IconTint.StyleInk, icon_st)
+            })
+            v.on_click(Msg.ClearQuery)
+            v.describe_label("Clear search")
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Provider filter: one strip of eight equal cells
+// ---------------------------------------------------------------------------
+
+priv fn draw_provider_filter(state: AppState, mut v: ui.View<Msg>) {
+    // A clicked control keeps focus and paints `pressed_bg` once a key is used, so idle cells
+    // and rows never press to the selected fill: that would show two selections.
+    let idle = ui.Style {
+        hover_bg: .Some(tk_hover())
+        pressed_bg: .Some(tk_hover())
+        radius: RADIUS_ROW_PT
+    }
+    let idle_st = v.style(idle)
+    let dim_st = v.style(ui.Style { opacity: 0.35, ..idle })
+    let active_st = v.style(ui.Style {
+        bg: .Some(tk_selected())
+        hover_bg: .Some(tk_selected())
+        pressed_bg: .Some(tk_selected())
+        radius: RADIUS_ROW_PT
+    })
+    let none_active = state.provider_filter is .None
+    let all_ink = v.style(ui.Style {
+        font: ty_ui_med()
+        color: .Some(if none_active { tk_ink() } else { tk_ink_2() })
+    })
+    let cell = ui.Box { w: .Fill, h: .Fixed { pt: FILTER_H_PT }, align: .Center, justify: .Center }
+    let providers = provider_all()
+
+    v.row("provider-bar", ui.Box { w: .Fill, h: .Fixed { pt: FILTER_H_PT } }, |mut v| {
+        v.row("filter-all", ui.Box { style: if none_active { active_st } else { idle_st }, ..cell }, |mut v| {
+            v.text("lbl", "All", all_ink)
+        })
+        v.on_click(Msg.SelectProvider { provider: .None })
+        v.describe_label("Show all sessions")
+        v.describe(if none_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+
+        for i in 0..7u64 {
+            let p = providers[i]
+            let active = state.provider_filter is .Some(cur) && cur == p
+            let known_empty = state.catalog_loaded && state.counts[i] == 0u64
+            let st = if active { active_st } else if known_empty { dim_st } else { idle_st }
+            v.row_ix(i, ui.Box { style: st, ..cell }, |mut v| {
+                draw_provider_logo(state.logos, p, mut v, "ic", 18.0)
+            })
+            v.on_click(Msg.SelectProvider { provider: .Some(p) })
+            v.describe_label("Show ${p.display_name()} sessions")
+            v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Session list
+// ---------------------------------------------------------------------------
+
+priv fn group_head_h(row: u64) -> f32 {
+    LINE_META_PT + LINE_GAP_PT + (if row == 0u64 { GROUP_GAP_FIRST_PT } else { GROUP_GAP_PT })
+}
+
+priv fn row_group(s: AppState, row: u64) -> SessionGroup {
+    let ix = s.visible[row]
+    let at: Option<std.time.Timestamp> = if ix < s.sessions.len() { s.sessions[ix].last_updated } else { .None }
+    session_group(at, s.now_ns, s.tz_offset_s)
+}
+
+// The heading `row` starts with, if it is the first of its group. The unfiltered and the
+// provider-filtered list are newest first with undated sessions last, so groups never repeat.
+fn group_heading(s: AppState, row: u64) -> Option<SessionGroup> {
+    let group = row_group(s, row)
+    if row > 0u64 && row_group(s, row - 1u64) == group { .None } else { .Some(group) }
+}
+
+// Layout heights for `rebuild_sidebar_vlist`. They match what draw produces, so a rebuild
+// keeps the scroll position. Only a snippet that fills one line is 14 pt shorter.
+fn sidebar_row_height(s: AppState, row: u64, searching: bool) -> f32 {
+    let h = ROW_PAD_Y_PT * 2.0 + LINE_TITLE_PT + LINE_GAP_PT + LINE_META_PT
+    h += if row + 1u64 == s.visible.len() { LIST_END_PT } else { ROW_GAP_PT }
+    if searching {
+        let ix = s.visible[row]
+        if ix < s.sessions.len() && s.snippets.contains(s.sessions[ix].id) { h += LINE_GAP_PT + LINE_META_PT * 2.0 }
+    } else if group_heading(s, row) is .Some(_) {
+        h += group_head_h(row)
+    }
+    h
+}
+
+// Height the session list gets in the current window.
+fn sidebar_list_height(s: AppState) -> f32 {
+    let notice = sidebar_notice(s, !std.text.trim(s.query).is_empty())
+    let below = if notice.is_empty() { 0.0 } else { NOTICE_H_PT + 1.0 }
+    std.num.max<f32>(s.win_h - TITLEBAR_H_PT - SEARCH_H_PT - FILTER_H_PT - 16.0 - below, 200.0)
+}
+
+@derive(Copy)
+priv struct SidebarRowStyles {
+    wrap: ui.StyleId
+    wrap_last: ui.StyleId
+    group: ui.StyleId
+    group_first: ui.StyleId
+    card: ui.StyleId
+    card_selected: ui.StyleId
+    title: ui.StyleId
+    folder: ui.StyleId
+    time: ui.StyleId
+    time_selected: ui.StyleId
+    snippet: ui.StyleId
+    snippet_hit: ui.StyleId
+}
+
+priv fn make_sidebar_row_styles(mut v: ui.View<Msg>) -> SidebarRowStyles {
+    let card = ui.Style {
+        hover_bg: .Some(tk_hover())
+        pressed_bg: .Some(tk_hover())
+        radius: RADIUS_ROW_PT
+        pad: ui.Insets.xy(CELL_PAD_PT, ROW_PAD_Y_PT)
+    }
+    let wrap = ui.Insets { left: SIDE_PAD_PT, top: 0.0, right: SIDE_PAD_PT, bottom: ROW_GAP_PT }
+    let group = ui.Insets { left: CELL_PAD_PT, top: GROUP_GAP_PT, right: CELL_PAD_PT, bottom: LINE_GAP_PT }
+    SidebarRowStyles {
+        wrap: v.style(ui.Style { pad: wrap })
+        wrap_last: v.style(ui.Style { pad: ui.Insets { bottom: LIST_END_PT, ..wrap } })
+        group: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()), pad: group })
+        group_first: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()), pad: ui.Insets { top: GROUP_GAP_FIRST_PT, ..group } })
+        card: v.style(card)
+        card_selected: v.style(ui.Style {
+            bg: .Some(tk_selected())
+            hover_bg: .Some(tk_selected())
+            pressed_bg: .Some(tk_selected())
+            ..card
+        })
+        title: v.style(ui.Style { font: ty_ui_med(), color: .Some(tk_ink()) })
+        folder: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_2()) })
+        time: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()) })
+        time_selected: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_2()) })
+        snippet: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_2()) })
+        snippet_hit: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink()) })
+    }
+}
+
+priv fn draw_session_list(state: AppState, searching: bool, mut v: ui.View<Msg>) {
+    let rs = make_sidebar_row_styles(mut v)
+    let at = state.sidebar_vlist.shown()
+    let tokens = if searching { query_tokens(state.query) } else { Vec.new<str>() }
+    let n_rows = state.visible.len()
+    let n_sess = state.sessions.len()
+    let n_disp = state.displays.len()
+
+    v.list("session-list", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+        for row_i in at.first..at.end {
+            let wrap = if row_i + 1u64 == n_rows { rs.wrap_last } else { rs.wrap }
+            v.col_ix(row_i, ui.Box { w: .Fill, h: .Hug, style: wrap }, |mut v| {
+                if row_i >= n_rows { return }
+                let sess_ix = state.visible[row_i]
+                if sess_ix >= n_sess || sess_ix >= n_disp { return }
+                let sess = state.sessions[sess_ix]
+                let disp = state.displays[sess_ix]
+                let selected = state.selected_index is .Some(six) && six == sess_ix
+
+                // The heading sits inside the first row of its group, so list rows stay 1:1 with
+                // `state.visible`. Search results are not in date order and get none.
+                if !searching && group_heading(state, row_i) is .Some(group) {
+                    v.text_box("group", group.label(), .Fill, .Fixed { pt: group_head_h(row_i) },
+                        if row_i == 0u64 { rs.group_first } else { rs.group })
+                    v.describe_heading()
+                }
+
+                v.row("card", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                    align: .Start
+                    style: if selected { rs.card_selected } else { rs.card }
+                }, |mut v| {
+                    draw_provider_logo(state.logos, sess.provider, mut v, "logo", ROW_LOGO_PT)
+                    v.col("text", ui.Box { w: .Fill, h: .Hug, gap: LINE_GAP_PT }, |mut v| {
+                        v.text_box("title", disp.title_display, .Fill, .Fixed { pt: LINE_TITLE_PT }, rs.title)
+                        v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: LINE_META_PT }, gap: 8.0 }, |mut v| {
+                            // Without a folder the row names its tool, so the line is never blank.
+                            if disp.repo_name.is_empty() {
+                                v.text_box("folder", sess.provider.display_name(), .Fill, .Fixed { pt: LINE_META_PT }, rs.folder)
+                            } else {
+                                v.text_box("folder", disp.repo_name, .Fill, .Fixed { pt: LINE_META_PT }, rs.folder)
+                            }
+                            if !disp.time_label.is_empty() {
+                                v.text_box("time", disp.time_label, .Hug, .Fixed { pt: LINE_META_PT }, if selected { rs.time_selected } else { rs.time })
+                            }
+                        })
+                        if searching && state.snippets.get_view(sess.id) is .Some(sn) {
+                            draw_snippet(mut v, sn, tokens, rs)
+                        }
+                    })
+                })
+                v.on_click(Msg.SelectRow { row: row_i })
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            })
+        }
+    })
+    v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| {
+        match ev.kind {
+            ui.InputKind.Wheel { dy, .. } => ui.Reply.Send(Msg.SidebarWheel { dy }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Empty states and footer
+// ---------------------------------------------------------------------------
+
+priv fn draw_empty_list(state: AppState, searching: bool, mut v: ui.View<Msg>) {
+    let text_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_2()), pad: ui.Insets.xy(CELL_PAD_PT, 0.0) })
+    let name = match state.provider_filter {
+        .Some(p) => "${p.display_name()} "
+        .None => ""
+    }
+    let no_sessions = state.sessions.len() == 0u64
+    let msg = if no_sessions && (state.scanning || !state.catalog_loaded) {
+        "Looking for sessions on this Mac."
+    } else if no_sessions {
+        "No sessions on this Mac yet. Start one in Claude Code, Codex or another tool above, then refresh."
+    } else if searching && state.search_loading {
+        "Searching transcripts."
+    } else if searching {
+        "No ${name}sessions match this search."
+    } else {
+        "No ${name}sessions on this Mac."
+    }
+    v.col("empty-list", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 4.0
+        pad: ui.Insets.xy(SIDE_PAD_PT, 8.0)
+    }, |mut v| {
+        v.text_box("msg", msg, .Fill, .Hug, text_st)
+        if searching && !state.search_loading {
+            let btn_st = v.style(ui.Style {
+                hover_bg: .Some(tk_hover())
+                pressed_bg: .Some(tk_selected())
+                radius: RADIUS_ROW_PT
+                pad: ui.Insets.xy(CELL_PAD_PT, 0.0)
+            })
+            let lbl_st = v.style(ui.Style { font: ty_ui_med(), color: .Some(tk_ink()) })
+            v.row("clear-search", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, style: btn_st }, |mut v| {
+                v.text("lbl", "Clear search", lbl_st)
+            })
+            v.on_click(Msg.ClearQuery)
+        }
+    })
+}
+
+// Silent unless something changes what the user can do or trust.
+priv fn sidebar_notice(state: AppState, searching: bool) -> str {
+    if searching && state.indexed_done < state.indexed_total {
+        "Still indexing. Results may be incomplete."
+    } else if !state.ghostty_available {
+        "Install Ghostty to resume sessions."
+    } else {
+        ""
+    }
+}
+
+fn draw_sidebar(state: AppState, mut v: ui.View<Msg>) {
+    let searching = !std.text.trim(state.query).is_empty()
+    let notice = sidebar_notice(state, searching)
+    let side_st = v.style(ui.Style { bg: .Some(tk_sidebar()) })
+    let edge_st = v.style(ui.Style { bg: .Some(tk_hairline()) })
+
+    // The list is a direct child of "sidebar" (see `sidebar_list_id`) and spans its full
+    // width, so the wheel works everywhere and focus rings are not clipped.
+    v.col("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W_PT }, h: .Fill, gap: 0.0, style: side_st }, |mut v| {
+        v.col("controls", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0
+            pad: ui.Insets { left: SIDE_PAD_PT, top: TITLEBAR_H_PT, right: SIDE_PAD_PT, bottom: 7.0 }
+        }, |mut v| {
+            v.row("search-row", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL_ROW_H_PT }, gap: 4.0, align: .Center }, |mut v| {
+                draw_search_box(state, mut v)
+                draw_refresh(state, mut v)
+            })
+            draw_provider_filter(state, mut v)
+        })
+        // A hairline marks the cut only once rows have scrolled under it.
+        let scrolled = state.visible.len() > 0u64 && state.sidebar_vlist.offset() > 0i64
+        v.rect("list-edge", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: if scrolled { edge_st } else { ui.StyleId.none() } })
+        if state.visible.len() == 0u64 {
+            draw_empty_list(state, searching, mut v)
+        } else {
+            draw_session_list(state, searching, mut v)
+        }
+        if !notice.is_empty() {
+            let note_st = v.style(ui.Style {
+                font: ty_meta()
+                color: .Some(tk_ink_2())
+                pad: ui.Insets { left: SIDE_PAD_PT + CELL_PAD_PT, top: 10.0, right: SIDE_PAD_PT + CELL_PAD_PT, bottom: 12.0 }
+            })
+            v.rect("notice-edge", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: edge_st })
+            v.text_box("notice", notice, .Fill, .Fixed { pt: NOTICE_H_PT }, note_st)
+        }
+    })
+}

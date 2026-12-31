@@ -1,0 +1,808 @@
+namespace sessionfinder
+
+// The transcript, set as one reading column.
+//
+// Speakers are told apart by form: your messages sit in a filled bubble on the
+// right, replies are plain text on the page. Everything shares the column's edges.
+
+priv const CHAT_SIDE_PT: f32 = 32.0        // least margin beside the column
+priv const CHAT_TOP_PT: f32 = 24.0
+priv const CHAT_BOTTOM_PT: f32 = 48.0
+priv const BUBBLE_SHARE: f32 = 0.8         // of the column
+priv const BUBBLE_PAD_X_PT: f32 = 16.0
+priv const BUBBLE_PAD_Y_PT: f32 = 12.0
+priv const CODE_PAD_PT: f32 = 12.0
+priv const BULLET_W_PT: f32 = 12.0         // centers the dot over a "1."
+priv const TOOL_LINE_H_PT: f32 = 24.0
+priv const TOOL_INDENT_PT: f32 = 16.0      // under the first word of the tool line
+priv const OUTPUT_MAX_ROWS: u64 = 16u64
+
+struct ChatStyles {
+    bubble: ui.StyleId
+    prose: ui.StyleId
+    heading_1: ui.StyleId
+    heading_2: ui.StyleId
+    bullet: ui.StyleId
+    code: ui.StyleId
+    code_text: ui.StyleId
+    output_text: ui.StyleId
+    meta: ui.StyleId
+    note: ui.StyleId
+    rule: ui.StyleId
+    tool_line: ui.StyleId
+    tool_count: ui.StyleId
+    tool_names: ui.StyleId
+    entry_name: ui.StyleId
+    entry_text: ui.StyleId
+    read: RichType
+    head_1: RichType
+    head_2: RichType
+    code_advance: f32
+}
+
+priv fn make_chat_styles(mut v: ui.View<Msg>) -> ChatStyles {
+    let code_pad = ui.Insets.all(CODE_PAD_PT)
+    ChatStyles {
+        bubble: v.style(ui.Style {
+            bg: .Some(tk_raised())
+            radius: RADIUS_CARD_PT
+            pad: ui.Insets.xy(BUBBLE_PAD_X_PT, BUBBLE_PAD_Y_PT)
+        })
+        prose: v.style(ui.Style { font: ty_read(), color: .Some(tk_ink_body()) })
+        heading_1: v.style(ui.Style { font: ty_heading(), color: .Some(tk_ink()) })
+        heading_2: v.style(ui.Style { font: ty_read_semi(), color: .Some(tk_ink()) })
+        bullet: v.style(ui.Style { font: ty_read(), color: .Some(tk_ink_2()), text_align: .Some(ui.TextAlign.Center) })
+        // Darker than the page, so code never looks like a message.
+        code: v.style(ui.Style { bg: .Some(tk_sidebar()), radius: 8.0, pad: code_pad })
+        code_text: v.style(ui.Style { font: ty_mono(), color: .Some(tk_ink_body()) })
+        output_text: v.style(ui.Style { font: ty_mono(), color: .Some(tk_ink_2()) })
+        meta: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()) })
+        note: v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()), text_align: .Some(ui.TextAlign.Center) })
+        rule: v.style(ui.Style { bg: .Some(tk_hairline()) })
+        tool_line: v.style(ui.Style { radius: RADIUS_ROW_PT })
+        tool_count: v.style(ui.Style {
+            font: ty_ui()
+            color: .Some(tk_ink_2())
+            hover_color: .Some(tk_ink())
+            inherit_hover: true
+        })
+        tool_names: v.style(ui.Style {
+            font: ty_ui()
+            color: .Some(tk_ink_3())
+            hover_color: .Some(tk_ink_2())
+            inherit_hover: true
+        })
+        entry_name: v.style(ui.Style { font: ty_ui_med(), color: .Some(tk_ink_2()) })
+        entry_text: v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+        read: rich_type(ty_read(), tk_ink_body())
+        head_1: rich_type(ty_heading(), tk_ink())
+        head_2: rich_type(ty_read_semi(), tk_ink())
+        code_advance: v.measure_text("0", ty_mono())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prose and code
+// ---------------------------------------------------------------------------
+
+// Plain text takes the native path; only text with real markup is laid out here.
+// `runs` counts what this message has measured: a row that needs more strings than the
+// text cache holds would redraw forever, so past the limit runs are placed roughly.
+fn draw_prose(mut v: ui.View<Msg>, key: str, text: str, w: f32, plain: ui.StyleId, ty: RichType, mut runs: u64) {
+    if rich_candidate(text) {
+        let rt = rich_parse(text)
+        if rt.styled {
+            let laid = rich_layout(mut v, rt, w, ty, if runs < RICH_EXACT_MAX { .Exact } else { .Rough })
+            draw_rich(mut v, key, rt, laid, w, ty)
+            runs += laid.runs.len()
+            return
+        }
+    }
+    v.text_box(key, text, .Fixed { pt: w }, .Hug, plain)
+}
+
+// Columns a character takes in the code font.
+@inline
+priv fn code_cols(text: str, i: u64) -> u64 {
+    let b: [u8] = text
+    if b[i] == '\t' { return 4u64 }
+    if b[i] < 0x80u8 { 1u64 } else { std.text.char_width(std.text.decode_char(text, i).c) }
+}
+
+priv fn line_cols(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0u64
+    let i = from
+    while i < to {
+        n += code_cols(text, i)
+        i += char_step(text, i)
+    }
+    n
+}
+
+priv fn line_end(text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let i = from
+    while i < b.len() && b[i] != '\n' { i += 1u64 }
+    i
+}
+
+priv fn widest_line(text: str) -> u64 {
+    let most: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = line_end(text, at)
+        most = std.num.max<u64>(most, line_cols(text, at, end))
+        at = end + 1u64
+    }
+    most
+}
+
+// Folds lines wider than `cols`, indenting what continues so it reads as one line.
+// `.None` when everything fits.
+fn fold_code(text: str, cols: u64) -> Option<str> {
+    if cols < 16u64 || widest_line(text) <= cols { return .None }
+    let b: [u8] = text
+    let out = std.text.with_capacity(text.len() + 64u64)
+    let at: u64 = 0u64
+    while at <= text.len() {
+        let end = line_end(text, at)
+        let lead = at
+        while lead < end && b[lead] == ' ' { lead += 1u64 }
+        let indent = std.num.min<u64>(lead - at + 4u64, cols / 2u64)
+        let used: u64 = 0u64
+        let from = at
+        let i = at
+        // Last place in this row where a word ended.
+        let brk = at
+        while i < end {
+            let w = code_cols(text, i)
+            if used + w > cols && i > from {
+                let cut = if brk > from { brk } else { i }
+                out.push(text[from..cut])
+                out.push("\n")
+                for _k in 0..indent { out.push(" ") }
+                used = indent + line_cols(text, cut, i)
+                from = cut
+                brk = cut
+            }
+            used += w
+            i += char_step(text, i)
+            if i > lead && b[i - 1u64] == ' ' { brk = i }
+        }
+        out.push(text[from..end])
+        if end < text.len() { out.push("\n") }
+        at = end + 1u64
+    }
+    .Some(out)
+}
+
+priv fn draw_code_text(mut v: ui.View<Msg>, key: str, text: str, w: f32, cs: ChatStyles, style: ui.StyleId) {
+    let cols = if cs.code_advance > 0.0 { std.f32.floor(w / cs.code_advance).to_u64() } else { 0u64 }
+    if fold_code(text, cols) is .Some(folded) {
+        v.text_box(key, folded, .Fixed { pt: w }, .Hug, style)
+        v.describe_label(text)
+    } else {
+        v.text_box(key, text, .Fixed { pt: w }, .Hug, style)
+    }
+}
+
+// "ts" from "ts title=a.ts" or "ts {1,3}"; empty when the fence names something else.
+fn code_language(info: str) -> str {
+    let b: [u8] = info
+    let n: u64 = 0u64
+    while n < b.len() && (std.text.is_ascii_alnum(b[n]) || b[n] == '+' || b[n] == '#' || b[n] == '-' || b[n] == '.') { n += 1u64 }
+    let ends = n == b.len() || b[n] == ' ' || b[n] == '{' || b[n] == ','
+    if ends && n <= 20u64 { info[0..n] } else { "" }
+}
+
+priv fn draw_code(mut v: ui.View<Msg>, lang: str, text: str, w: f32, cs: ChatStyles) {
+    let name = code_language(lang)
+    let inner = w - CODE_PAD_PT * 2.0
+    if name.is_empty() {
+        v.col("c", ui.Box { w: .Fixed { pt: w }, h: .Hug, style: cs.code }, { mut v =>
+            draw_code_text(mut v, "t", text, inner, cs, cs.code_text)
+        })
+        return
+    }
+    // The language sits at the end of the first row. When that row is too long to
+    // share, the language gets its own column instead.
+    let beside = inner - std.f32.ceil(v.measure_text(name, ty_meta())) - CODE_PAD_PT
+    if line_cols(text, 0u64, line_end(text, 0u64)).to_f32() * cs.code_advance <= beside {
+        v.stack("c", ui.Box { w: .Fixed { pt: w }, h: .Hug, style: cs.code }, { mut v =>
+            draw_code_text(mut v, "t", text, inner, cs, cs.code_text)
+            v.row("lang", ui.Box { w: .Fill, h: .Hug, justify: .End }, { mut v => v.text("l", name, cs.meta) })
+        })
+    } else {
+        v.row("c", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: CODE_PAD_PT, align: .Start, style: cs.code }, { mut v =>
+            draw_code_text(mut v, "t", text, beside, cs, cs.code_text)
+            v.text("l", name, cs.meta)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum BlockKind { First, Text, Title, Subtitle, Item, Code, Rule }
+
+priv fn block_kind(b: ChatBlock) -> BlockKind {
+    match b {
+        ChatBlock.Paragraph { text } => if text == "---" { .Rule } else { .Text }
+        ChatBlock.Heading { level, .. } => if level <= 1u8 { .Title } else { .Subtitle }
+        ChatBlock.Bullet { .. } => .Item
+        ChatBlock.Code { .. } => .Code
+    }
+}
+
+// Space above a block. Headings sit closer to what they introduce.
+priv fn block_gap(prev: BlockKind, cur: BlockKind) -> f32 {
+    match (prev, cur) {
+        (.First, _) => 0.0
+        (.Title | .Subtitle, _) => 8.0
+        (_, .Title) => 24.0
+        (_, .Subtitle) | (_, .Rule) | (.Rule, _) => 20.0
+        (.Item | .Text, .Item) => 8.0
+        _ => 12.0
+    }
+}
+
+priv fn draw_chat_blocks(blocks: [ChatBlock], w: f32, in_bubble: bool, cs: ChatStyles, mut v: ui.View<Msg>) {
+    let prev = BlockKind.First
+    let runs: u64 = 0u64
+    for bi in 0..blocks.len() {
+        let kind = block_kind(blocks[bi])
+        let at = ui.Box {
+            w: .Fixed { pt: w }
+            h: .Hug
+            pad: ui.Insets { left: 0.0, top: block_gap(prev, kind), right: 0.0, bottom: 0.0 }
+        }
+        prev = kind
+        match blocks[bi] {
+            ChatBlock.Heading { level, text } => v.col_ix(bi, at, { mut v =>
+                if level <= 1u8 {
+                    draw_prose(mut v, "h", text, w, cs.heading_1, cs.head_1, mut runs)
+                } else {
+                    draw_prose(mut v, "h", text, w, cs.heading_2, cs.head_2, mut runs)
+                }
+                v.describe_heading()
+            })
+            ChatBlock.Paragraph { text } => v.col_ix(bi, at, { mut v =>
+                if kind == BlockKind.Rule {
+                    v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: cs.rule })
+                } else if has_table(text) {
+                    draw_with_tables(mut v, text, w, cs, mut runs)
+                } else {
+                    draw_prose(mut v, "p", text, w, cs.prose, cs.read, mut runs)
+                }
+            })
+            ChatBlock.Bullet { text } => v.row_ix(bi, at, { mut v =>
+                v.text_box("dot", "•", .Fixed { pt: BULLET_W_PT }, .Hug, cs.bullet)
+                v.decorative()
+                v.spacer("in", .Fixed { pt: RICH_LIST_INDENT_PT - BULLET_W_PT }, .Fixed { pt: 1.0 })
+                draw_prose(mut v, "b", text, w - RICH_LIST_INDENT_PT, cs.prose, cs.read, mut runs)
+            })
+            // The bubble is already a surface, so code inside it is set bare.
+            ChatBlock.Code { lang, text } => v.col_ix(bi, at, { mut v =>
+                if in_bubble {
+                    draw_code_text(mut v, "t", text, w, cs, cs.code_text)
+                } else {
+                    draw_code(mut v, lang, text, w, cs)
+                }
+            })
+        }
+    }
+}
+
+// A paragraph that holds tables, with any text before, between and after them.
+priv fn draw_with_tables(mut v: ui.View<Msg>, text: str, w: f32, cs: ChatStyles, mut runs: u64) {
+    v.col("tables", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 16.0 }, { mut v =>
+        let at: u64 = 0u64
+        let n: u64 = 0u64
+        while at < text.len() {
+            let table = next_table(text, at)
+            let stop = match table { .Some(t) => t.start, .None => text.len() }
+            let before = std.text.trim(text[at..stop])
+            if !before.is_empty() { draw_prose(mut v, "p-${n}", before, w, cs.prose, cs.read, mut runs) }
+            let .Some(t) = table else { break }
+            draw_table(mut v, "t-${n}", t, w, cs, mut runs)
+            at = t.end + 1u64
+            n += 1u64
+        }
+    })
+}
+
+// Width the blocks want on one line each, capped at `most`.
+priv fn blocks_width(mut v: ui.View<Msg>, blocks: [ChatBlock], most: f32, cs: ChatStyles) -> f32 {
+    if blocks.len() > 24u64 { return most }
+    let widest: f32 = 0.0
+    for b in blocks {
+        if widest >= most { return most }
+        let w: f32 = match b {
+            ChatBlock.Code { text, .. } => widest_line(text).to_f32() * cs.code_advance
+            ChatBlock.Paragraph { text } => if has_table(text) { most } else { prose_width(mut v, text, most, cs.read) }
+            ChatBlock.Bullet { text } => RICH_LIST_INDENT_PT + prose_width(mut v, text, most, cs.read)
+            ChatBlock.Heading { level, text } if level <= 1u8 => prose_width(mut v, text, most, cs.head_1)
+            ChatBlock.Heading { text, .. } => prose_width(mut v, text, most, cs.head_2)
+        }
+        widest = std.num.max<f32>(widest, std.f32.ceil(w) + 1.0)
+    }
+    std.num.min<f32>(widest, most)
+}
+
+priv fn prose_width(mut v: ui.View<Msg>, text: str, most: f32, ty: RichType) -> f32 {
+    // No sentence this long fits on one line, so don't measure it.
+    if text.len() > 240u64 { return most }
+    if rich_candidate(text) {
+        let rt = rich_parse(text)
+        if rt.styled { return rich_layout(mut v, rt, most, ty, .Hug).width }
+    }
+    let widest: f32 = 0.0
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = line_end(text, at)
+        let line: view str = text[at..end]
+        widest = std.num.max<f32>(widest, v.measure_text(line, ty.body))
+        at = end + 1u64
+    }
+    widest
+}
+
+// ---------------------------------------------------------------------------
+// Turns
+// ---------------------------------------------------------------------------
+
+priv fn draw_user_turn(mut v: ui.View<Msg>, blocks: [ChatBlock], time_label: str, col_w: f32, cs: ChatStyles) {
+    let most = std.f32.floor(col_w * BUBBLE_SHARE) - BUBBLE_PAD_X_PT * 2.0
+    let inner = blocks_width(mut v, blocks, most, cs)
+    v.col("user", ui.Box { w: .Fixed { pt: col_w }, h: .Hug, gap: 6.0, align: .End }, { mut v =>
+        v.col("bubble", ui.Box { w: .Fixed { pt: inner + BUBBLE_PAD_X_PT * 2.0 }, h: .Hug, style: cs.bubble }, { mut v =>
+            draw_chat_blocks(blocks, inner, true, cs, mut v)
+        })
+        if !time_label.is_empty() { v.text("time", time_label, cs.meta) }
+    })
+    v.describe_label("You")
+}
+
+// Only these stores record the model on each turn; the others keep a branch or an
+// agent name in `subtitle`.
+priv fn turn_model(p: AgentProvider, item: ChatItem) -> Option<view str> {
+    if !(p is .Claude | .Pi | .Factory) { return .None }
+    match item {
+        ChatItem.Turn { role, subtitle, .. } if role == TranscriptRole.Assistant => match subtitle {
+            .Some(m) if !m.is_empty() && !m.starts_with("<") => .Some(m)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+// True when the reader has not been told that this turn's model is in use: it differs
+// from the last turn that named one, or from the session's for the first.
+priv fn model_changed(items: [ChatItem], at: u64, sess: AgentSession) -> bool {
+    let .Some(model) = turn_model(sess.provider, items[at]) else { return false }
+    let from = at.saturating_sub(24u64)
+    let i = at
+    while i > from {
+        i -= 1u64
+        if turn_model(sess.provider, items[i]) is .Some(before) { return before != model }
+    }
+    match sess.model { .Some(m) => m != model, .None => false }
+}
+
+// ---------------------------------------------------------------------------
+// Tool calls
+// ---------------------------------------------------------------------------
+
+// Call ids that some stores put where the tool's name belongs.
+fn is_call_id(name: str) -> bool {
+    if name.starts_with("toolu_") || name.starts_with("tooluse_") || name.starts_with("chatcmpl-") || name.starts_with("fc_") { return true }
+    let b: [u8] = name
+    if name.starts_with("call_") || name.starts_with("call-") {
+        // `call_agent` could be a tool; `call_0a1B` could not.
+        for i in 5u64..b.len() { if !std.text.is_ascii_lower(b[i]) && b[i] != '_' { return true } }
+        return b.len() == 5u64
+    }
+    // A UUID, or any run of 12 or more letters and digits with at least two digits.
+    let run: u64 = 0u64
+    let digits: u64 = 0u64
+    let hex_groups: u64 = 0u64
+    for i in 0..=b.len() {
+        if i < b.len() && std.text.is_ascii_alnum(b[i]) {
+            run += 1u64
+            if std.text.is_ascii_digit(b[i]) { digits += 1u64 }
+            continue
+        }
+        if run >= 12u64 && digits >= 2u64 { return true }
+        if (run == 8u64 || run == 4u64) && i < b.len() && b[i] == '-' && digits > 0u64 { hex_groups += 1u64 }
+        run = 0u64
+        digits = 0u64
+    }
+    hex_groups >= 3u64
+}
+
+// The tool's own name, or empty when the store only kept an id or a generic title.
+fn tool_name(raw: str) -> str {
+    let name: view str = if raw.ends_with(" (result)") { raw[0..raw.len() - 9u64] } else { raw }
+    // "functions.bash:0" carries the name inside the id.
+    if name.starts_with("functions.") {
+        let rest: view str = name[10u64..]
+        let colon = rest.find(":") ?? rest.len()
+        return rest[0..colon].clone()
+    }
+    match name {
+        "" | "Tool" | "Tool call" | "Tool result" | "Tool activity" => ""
+        _ if is_call_id(name) => ""
+        _ => name.to_owned()
+    }
+}
+
+fn is_tool_result(raw: str) -> bool { raw == "Tool result" || raw.ends_with(" (result)") }
+
+priv const TOOL_NAMES_MAX: u64 = 8u64
+
+// "Read, Bash, Grep": each tool once, in the order used.
+fn tool_names_line(preview: str, entries: [ToolEntry]) -> str {
+    let names = Vec.with_capacity<str>(TOOL_NAMES_MAX)
+    for part in std.text.split(preview, " · ") {
+        // The last part may end in " +2", which counts ids as well as names.
+        let cut = part.rfind(" +") ?? part.len()
+        note_name(part[0..cut].clone(), mut names)
+    }
+    for e in entries {
+        if names.len() > TOOL_NAMES_MAX { break }
+        note_name(e.name, mut names)
+    }
+    if names.len() <= TOOL_NAMES_MAX { return std.text.join(names, ", ") }
+    names.truncate(TOOL_NAMES_MAX)
+    "${std.text.join(names, ", ")} and more"
+}
+
+priv fn note_name(raw: str, mut names: Vec<str>) {
+    let name = tool_name(raw)
+    if !name.is_empty() && !names.contains(name) { names.push(name) }
+}
+
+// Stores log a call and its result as two entries. The line counts calls.
+fn tool_call_count(count: u64, entries: [ToolEntry]) -> u64 {
+    if entries.len() != count { return count }
+    let results: u64 = 0u64
+    for e in entries { if is_tool_result(e.name) { results += 1u64 } }
+    if results < count { count - results } else { count }
+}
+
+// The loader opens each entry with "Type:", "Tool:" and "ID:" lines. The row already
+// names the tool, so the output starts after them.
+fn tool_body_start(detail: str) -> u64 {
+    if !detail.starts_with("Type: ") && !detail.starts_with("Tool: ") { return 0u64 }
+    let b: [u8] = detail
+    let at: u64 = 0u64
+    loop {
+        while at < b.len() && b[at] == '\n' { at += 1u64 }
+        let end = line_end(detail, at)
+        let line: view str = detail[at..end]
+        let known = line.starts_with("Type: ") || line.starts_with("Tool: ") || line.starts_with("ID: ")
+            || line == "Status: completed" || line == "Status: success"
+            || line == "Input:" || line == "Output:" || line == "Content:" || line == "Result:"
+        if !known || at >= b.len() { return at }
+        at = end
+        if line.ends_with(":") { return std.num.min<u64>(at + 1u64, b.len()) }
+    }
+}
+
+priv fn tool_id(detail: str) -> view str {
+    let at = detail.find("\nID: ") ?? detail.len()
+    if at == detail.len() { return "" }
+    detail[(at + 5u64)..line_end(detail, at + 1u64)]
+}
+
+// `"command": "ls -a",` from pretty-printed input becomes `ls -a`.
+fn tool_summary(summary: str) -> str {
+    if summary.starts_with("Type: ") { return "" }
+    let b: [u8] = summary
+    if b.len() == 0u64 || b[0] != '"' { return summary.clone() }
+    let key = summary.find("\": ") ?? 0u64
+    if key == 0u64 { return summary.clone() }
+    let from = key + 3u64
+    let to = b.len()
+    if to > from && b[to - 1u64] == ',' { to -= 1u64 }
+    if to > from && b[from] == '"' {
+        from += 1u64
+        if to > from && b[to - 1u64] == '"' { to -= 1u64 }
+    }
+    let value = summary[from..to].clone()
+    value.replace("\\\"", "\"").replace("\\n", " ")
+}
+
+// How much of `text` fits in `rows` rows of `cols`, and how many lines are left out.
+fn clip_output(text: str, cols: u64, rows: u64) -> (u64, u64) {
+    let used: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        let end = line_end(text, at)
+        let need = std.num.max<u64>(1u64, (line_cols(text, at, end) + cols - 1u64) / cols)
+        if used + need > rows {
+            let cut = if used == 0u64 { char_boundary_at(text, rows * cols) } else { at - 1u64 }
+            let hidden: u64 = if used == 0u64 { 0u64 } else { 1u64 }
+            let i = end
+            while i < text.len() {
+                hidden += 1u64
+                i = line_end(text, i + 1u64)
+            }
+            return (cut, hidden)
+        }
+        used += need
+        at = end + 1u64
+    }
+    (text.len(), 0u64)
+}
+
+priv fn hidden_lines_label(hidden: u64, detail: str) -> str {
+    if hidden == 0u64 { return "The rest of this line is hidden" }
+    // The loader cuts long output, so the count is a floor.
+    let cut = detail.len() + 8u64 >= TR_TOOL_DETAIL_MAX_CHARS && detail.ends_with("...")
+    let noun = if hidden == 1u64 { "line" } else { "lines" }
+    if cut { "At least ${hidden} more ${noun}" } else { "${hidden} more ${noun}" }
+}
+
+// What an entry adds below its row; empty when the row already says it all.
+fn tool_body(e: ToolEntry) -> view str {
+    let b: [u8] = e.detail
+    let from = tool_body_start(e.detail)
+    let to = b.len()
+    while to > from && is_space_byte(b[to - 1u64]) { to -= 1u64 }
+    let body: view str = e.detail[from..to]
+    // `{ "file_path": "a.ts" }` is one field, and the call's row shows it.
+    let one_field = body.starts_with("{\n") && body.ends_with("\n}") && std.text.count(body, "\n") == 2u64
+    if !is_tool_result(e.name) && (body == e.summary || (one_field && !e.summary.ends_with("..."))) { "" } else { body }
+}
+
+priv fn draw_tool_output(mut v: ui.View<Msg>, body: view str, detail: str, w: f32, cs: ChatStyles) {
+    let inner = w - CODE_PAD_PT * 2.0
+    let cols = if cs.code_advance > 0.0 { std.f32.floor(inner / cs.code_advance).to_u64() } else { 80u64 }
+    let (cut, hidden) = clip_output(body, std.num.max<u64>(cols, 16u64), OUTPUT_MAX_ROWS)
+    v.col("out", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 8.0, style: cs.code }, { mut v =>
+        draw_code_text(mut v, "t", body[0..cut], inner, cs, cs.output_text)
+        if cut < body.len() { v.text("more", hidden_lines_label(hidden, detail), cs.meta) }
+    })
+}
+
+// A result belongs to the entry before it when both carry the same id or name.
+priv fn follows_its_call(entries: [ToolEntry], i: u64) -> bool {
+    if i == 0u64 || !is_tool_result(entries[i].name) || is_tool_result(entries[i - 1u64].name) { return false }
+    let id = tool_id(entries[i].detail)
+    let before = tool_id(entries[i - 1u64].detail)
+    if !id.is_empty() && !before.is_empty() { return id == before }
+    let name = tool_name(entries[i].name)
+    !name.is_empty() && name == tool_name(entries[i - 1u64].name)
+}
+
+// "Bash" for a call, "Bash result" for a result shown on its own.
+priv fn entry_label(entries: [ToolEntry], i: u64) -> str {
+    let name = tool_name(entries[i].name)
+    if !is_tool_result(entries[i].name) { return if name.is_empty() { "Tool call" } else { name } }
+    if name.is_empty() {
+        let id = tool_id(entries[i].detail)
+        let k = i
+        while k > i.saturating_sub(24u64) && !id.is_empty() && name.is_empty() {
+            k -= 1u64
+            if !is_tool_result(entries[k].name) && tool_id(entries[k].detail) == id { name = tool_name(entries[k].name) }
+        }
+    }
+    if name.is_empty() { "Result" } else { "${name} result" }
+}
+
+priv fn draw_tool_entries(mut v: ui.View<Msg>, entries: [ToolEntry], w: f32, cs: ChatStyles) {
+    for i in 0..entries.len() {
+        let attached = follows_its_call(entries, i)
+        let is_result = is_tool_result(entries[i].name)
+        let body = tool_body(entries[i])
+        // A one-line result that has a row of its own fits in it.
+        let inline = is_result && !attached && body.len() <= 90u64 && !body.contains("\n")
+        // Bare rows stack tightly; a row after an output starts a new group.
+        let top: f32 = if attached || i == 0u64 || tool_body(entries[i - 1u64]).is_empty() { 4.0 } else { 12.0 }
+        v.col_ix(i, ui.Box {
+            w: .Fixed { pt: w }
+            h: .Hug
+            gap: 8.0
+            pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 }
+        }, { mut v =>
+            if !attached {
+                v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 8.0, align: .Center }, { mut v =>
+                    v.text("name", entry_label(entries, i), cs.entry_name)
+                    let said: str = if !is_result { tool_summary(entries[i].summary) } else if inline { body.to_owned() } else { "" }
+                    v.text_box("sum", said, .Fill, .Fixed { pt: 18.0 }, cs.entry_text)
+                })
+            }
+            if !body.is_empty() && !inline { draw_tool_output(mut v, body, entries[i].detail, w, cs) }
+        })
+    }
+}
+
+priv fn draw_tool_group(
+    mut v: ui.View<Msg>,
+    id: str,
+    item_ix: u64,
+    count: u64,
+    names_preview: str,
+    entries: [ToolEntry],
+    expanded: bool,
+    col_w: f32,
+    cs: ChatStyles,
+) {
+    v.row("line", ui.Box {
+        w: .Fixed { pt: col_w }
+        h: .Fixed { pt: TOOL_LINE_H_PT }
+        gap: 8.0
+        align: .Center
+        style: cs.tool_line
+    }, { mut v =>
+        // The box is as narrow as the glyph, so its ink starts on the column's edge.
+        v.icon_styled("chev", if expanded { "chevron.down" } else { "chevron.right" }, ui.Size { w: 8.0, h: 8.0 },
+            ui.IconSpec { weight: 2u8, pt_size: 9.0 }, cs.tool_names)
+        let calls = tool_call_count(count, entries)
+        v.text("count", if calls == 1u64 { "1 tool call" } else { "${calls} tool calls" }, cs.tool_count)
+        v.text_box("names", tool_names_line(names_preview, entries), .Fill, .Fixed { pt: 18.0 }, cs.tool_names)
+    })
+    v.on_click(Msg.ToggleToolGroup { id: id.clone(), item_ix })
+    v.describe(if expanded { ui.EXPANDED } else { 0u8 }, "")
+    if expanded {
+        v.col("entries", ui.Box {
+            w: .Fixed { pt: col_w }
+            h: .Hug
+            pad: ui.Insets { left: TOOL_INDENT_PT, top: 0.0, right: 0.0, bottom: 8.0 }
+        }, { mut v => draw_tool_entries(mut v, entries, col_w - TOOL_INDENT_PT, cs) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// List rows
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum ChatKind { User, Reply, Tools, Note }
+
+priv fn chat_kind(item: ChatItem) -> ChatKind {
+    match item {
+        ChatItem.Turn { role, .. } => if role == TranscriptRole.User { .User } else { .Reply }
+        ChatItem.ToolGroup { .. } => .Tools
+        ChatItem.EventNote { .. } => .Note
+    }
+}
+
+// Space above a row. A new question opens the widest gap. The tool line is taller
+// than its text, so its gaps read about 4 pt larger.
+priv fn chat_gap(prev: ChatKind, cur: ChatKind) -> f32 {
+    match (prev, cur) {
+        (_, .User) => 32.0
+        (.Note, _) | (_, .Note) => 24.0
+        (.User, _) => 20.0
+        _ => 12.0
+    }
+}
+
+// Generic labels say nothing the text doesn't.
+fn event_text(label: str, text: str) -> str {
+    if text.is_empty() { return label.clone() }
+    match label {
+        "" | "Event" | "System" | "Assistant" | "Tool" => text.clone()
+        _ => "${label}: ${text}"
+    }
+}
+
+@inline
+priv fn open_bit(state: AppState, at: u64) -> u64 {
+    match state.transcript.items[at] {
+        ChatItem.ToolGroup { id, .. } if state.expanded_tools.contains(id) => 1u64
+        _ => 0u64
+    }
+}
+
+@inline
+priv fn model_bit(state: AppState, sess: AgentSession, at: u64) -> u64 {
+    if model_changed(state.transcript.items, at, sess) { 2u64 } else { 0u64 }
+}
+
+priv fn draw_chat_item(state: AppState, sess: AgentSession, at: u64, col_w: f32, cs: ChatStyles, mut v: ui.View<Msg>) {
+    match state.transcript.items[at] {
+        ChatItem.Turn { role, subtitle, time_label, blocks, .. } => {
+            if role == TranscriptRole.User {
+                draw_user_turn(mut v, blocks, time_label, col_w, cs)
+            } else {
+                v.col("reply", ui.Box { w: .Fixed { pt: col_w }, h: .Hug, gap: 6.0 }, { mut v =>
+                    if model_changed(state.transcript.items, at, sess) && subtitle is .Some(model) {
+                        v.text("model", model, cs.meta)
+                    }
+                    v.col("body", ui.Box { w: .Fill, h: .Hug }, { mut v => draw_chat_blocks(blocks, col_w, false, cs, mut v) })
+                })
+                v.describe_label(sess.provider.display_name())
+            }
+        }
+        ChatItem.ToolGroup { id, count, names_preview, entries, .. } => {
+            let expanded = state.expanded_tools.contains(id)
+            v.col("tools", ui.Box { w: .Fixed { pt: col_w }, h: .Hug }, { mut v =>
+                draw_tool_group(mut v, id, at, count, names_preview, entries, expanded, col_w, cs)
+            })
+        }
+        ChatItem.EventNote { label, text, .. } => {
+            v.text_box("event", event_text(label, text), .Fixed { pt: col_w }, .Hug, cs.note)
+        }
+    }
+}
+
+// Most loads finish within a frame or two. The opacity window keeps the spinner
+// invisible until its fade is nearly done, so only long loads ever show it.
+priv fn draw_chat_loading(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        fade_enter: true
+        opacity_window: ui.OpacityWindow { start: 0.95, end: 1.0 }
+    })
+    v.col("chat-loading", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }, { mut v =>
+        ui.kit.spinner(mut v, "spin", 16.0, tk_ink_3())
+    })
+    v.describe_label("Loading transcript")
+}
+
+fn draw_chat_pane(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
+    let sess = state.sessions[sess_ix]
+    let page = v.style(ui.Style { bg: .Some(tk_content()) })
+
+    v.stack("chat-wrap", ui.Box { w: .Fill, h: .Fill, style: page }, { mut v =>
+        let item_len = state.transcript.items.len()
+        if item_len == 0u64 {
+            if state.transcript_loading {
+                // The first load mounts the pane itself, and a fade needs a mounted parent:
+                // the spinner would flash. That load stays blank.
+                if state.transcript_seq != 1u64 { draw_chat_loading(mut v) }
+                return
+            }
+            v.col("chat-empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, { mut v =>
+                let st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+                v.text("ce-txt", state.transcript.note ?? "This session has no readable messages.", st)
+            })
+            return
+        }
+
+        let cs = make_chat_styles(mut v)
+        let pane_w = v.width() - SIDEBAR_W_PT - 1.0
+        let col_w = std.f32.floor(std.num.min<f32>(READ_COL_PT, pane_w - CHAT_SIDE_PT * 2.0))
+        let at = state.chat_vlist.shown()
+
+        v.list("chat-list", ui.Box { w: .Fill, h: .Fill }, at, { mut v =>
+            for item_i in at.first..at.end {
+                if item_i >= item_len { continue }
+                let top = if item_i == 0u64 {
+                    CHAT_TOP_PT
+                } else {
+                    chat_gap(chat_kind(state.transcript.items[item_i - 1u64]), chat_kind(state.transcript.items[item_i]))
+                }
+                let bottom: f32 = if item_i + 1u64 == item_len { CHAT_BOTTOM_PT } else { 0.0 }
+                v.col_ix(item_i, ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    pad: ui.Insets { left: 0.0, top, right: 0.0, bottom }
+                }, { mut v =>
+                    if item_i == 0u64 && state.transcript.truncated_large_file {
+                        v.text_box("large", "Showing the end of this ${format_bytes_short(state.transcript.source_bytes)} session.",
+                            .Fixed { pt: col_w }, .Hug, cs.note)
+                        v.spacer("large-gap", .Fill, .Fixed { pt: CHAT_TOP_PT })
+                    }
+                    // A row's content only changes with these, so scrolling replays it.
+                    let rev = std.hash.mix64(state.transcript_seq * 4u64 + open_bit(state, item_i) + model_bit(state, sess, item_i))
+                        ^ std.hash.mix64(col_w.to_bits().to_u64())
+                    v.col_rev("row", rev, ui.Box { w: .Fixed { pt: col_w }, h: .Hug }, { mut v =>
+                        draw_chat_item(state, sess, item_i, col_w, cs, mut v)
+                    })
+                })
+            }
+        })
+        v.on_input_masked(ui.InputMask.of(.Wheel), { move ev =>
+            match ev.kind {
+                ui.InputKind.Wheel { dy, .. } => ui.Reply.Send(Msg.ChatWheel { dy }),
+                _ => ui.Reply.Pass,
+            }
+        })
+    })
+}

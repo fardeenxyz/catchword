@@ -1,0 +1,2131 @@
+namespace sessionfinder
+
+// Transcript loading & document-style chat structuring.
+// Bounded tail reads, zero-clone JSON view inspection, budgeted pretty printing,
+// single-pass Codex rollout parsing, and indexed 2-query OpenCode DB loading.
+
+const TR_JSONL_TAIL_BYTES: u64 = 2_097_152u64
+const TR_CODEX_TAIL_BYTES: u64 = 4_194_304u64
+const TR_PRETTY_MAX_BYTES: u64 = 6144u64
+const TR_RAW_FIELD_MAX_BYTES: u64 = 32_768u64
+const TR_MAX_MESSAGES: u64 = 500u64
+const TR_TOOL_SUMMARY_MAX_CHARS: u64 = 90u64
+const TR_TOOL_DETAIL_MAX_CHARS: u64 = 4000u64
+const TR_CODE_MAX_LINES: u64 = 60u64
+const TR_CODE_MAX_BYTES: u64 = 4000u64
+
+priv struct LoadedTranscript {
+    messages: Vec<TranscriptMessage>
+    truncated_large_file: bool = false
+    source_bytes: u64 = 0u64
+}
+
+priv fn loaded_empty() -> LoadedTranscript {
+    LoadedTranscript {
+        messages: Vec.new<TranscriptMessage>(),
+        truncated_large_file: false,
+        source_bytes: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+pub fn load_transcript(session: AgentSession) -> TranscriptResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let loaded = match session.provider {
+        AgentProvider.Claude => tr_load_jsonl(session.source_path, AgentProvider.Claude),
+        AgentProvider.Factory => tr_load_jsonl(session.source_path, AgentProvider.Factory),
+        AgentProvider.Pi => tr_load_jsonl(session.source_path, AgentProvider.Pi),
+        AgentProvider.CommandCode => tr_load_jsonl(session.source_path, AgentProvider.CommandCode),
+        AgentProvider.Grok => tr_load_grok(session),
+        AgentProvider.OpenCode => tr_load_opencode(session),
+        AgentProvider.Codex => tr_load_codex(session),
+    }
+    if loaded.messages.len() == 0u64 {
+        let note = if loaded.truncated_large_file {
+            "No readable transcript messages were found in the latest tail of this ${format_bytes_short(loaded.source_bytes)} session file."
+        } else {
+            tr_empty_note(session.provider)
+        }
+        return TranscriptResult {
+            messages: Vec.new<TranscriptMessage>(),
+            note: .Some(note),
+            items: Vec.new<ChatItem>(),
+            truncated_large_file: loaded.truncated_large_file,
+            source_bytes: loaded.source_bytes,
+        }
+    }
+    TranscriptResult {
+        messages: loaded.messages,
+        note: .None,
+        items: Vec.new<ChatItem>(),
+        truncated_large_file: loaded.truncated_large_file,
+        source_bytes: loaded.source_bytes,
+    }
+}
+
+pub fn load_transcript_structured(
+    session: AgentSession,
+    tz_offset_s: i64,
+) -> TranscriptResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let res = load_transcript(session)
+    if res.messages.len() > 0u64 {
+        res.items = build_chat_items(res.messages.view_of(), session.provider, tz_offset_s)
+    }
+    res
+}
+
+pub fn transcript_plain_text(result: TranscriptResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0..result.messages.len() {
+        if i > 0u64 { out.push_str("\n\n") }
+        let msg = result.messages[i]
+        out.push_byte(91u8) // '['
+        match msg.title {
+            .Some(t) => out.push_str(t),
+            .None => out.push_str(msg.role.display_name()),
+        }
+        out.push_str("] ")
+        out.push_str(msg.text)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_empty_note(provider: AgentProvider) -> str {
+    match provider {
+        AgentProvider.Codex => "No local Codex transcript messages were found for this saved thread.",
+        _ => "No readable transcript messages were found in the local session source.",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Document-style chat structuring (runs off the UI thread)
+// ---------------------------------------------------------------------------
+
+pub fn build_chat_items(
+    messages: [TranscriptMessage],
+    provider: AgentProvider,
+    tz_offset_s: i64,
+) -> Vec<ChatItem> {
+    let items = Vec.new<ChatItem>()
+    let assistant_label = provider.display_name()
+    let n = messages.len()
+    let i: u64 = 0u64
+    while i < n {
+        let m = messages[i]
+        if tr_is_tool_msg(m) {
+            let entries = Vec.new<ToolEntry>()
+            let unique_names = Vec.new<str>()
+            let seen_names = Set.new<str>()
+            let group_id = "tg-${m.id}"
+            let j = i
+            while j < n && tr_is_tool_msg(messages[j]) {
+                let tm = messages[j]
+                let (entry_name, base_name) = tr_tool_entry_names(tm)
+                if !base_name.is_empty() && seen_names.insert(base_name.clone()) {
+                    unique_names.push(base_name)
+                }
+                let entry = ToolEntry {
+                    name: entry_name,
+                    summary: tr_tool_summary(tm.text),
+                    detail: tr_truncate_chars(tm.text, TR_TOOL_DETAIL_MAX_CHARS),
+                    time_label: tr_time_label(tm.timestamp, tz_offset_s),
+                }
+                entries.push(move entry)
+                j += 1u64
+            }
+            let count = entries.len()
+            let preview = tr_build_names_preview(unique_names.view_of())
+            items.push(ChatItem.ToolGroup {
+                id: group_id,
+                count,
+                names_preview: preview,
+                entries,
+                est_height: 44.0f32,
+            })
+            i = j
+            continue
+        }
+        match m.role {
+            TranscriptRole.User => {
+                let blocks = tr_parse_chat_blocks(m.text)
+                if blocks.len() > 0u64 {
+                    let est = tr_estimate_turn_height(blocks.view_of())
+                    items.push(ChatItem.Turn {
+                        id: m.id.clone(),
+                        role: TranscriptRole.User,
+                        label: "You",
+                        subtitle: tr_clone_opt_str(m.subtitle),
+                        time_label: tr_time_label(m.timestamp, tz_offset_s),
+                        blocks,
+                        est_height: est,
+                    })
+                }
+            }
+            TranscriptRole.Assistant => {
+                let blocks = tr_parse_chat_blocks(m.text)
+                if blocks.len() > 0u64 {
+                    let est = tr_estimate_turn_height(blocks.view_of())
+                    items.push(ChatItem.Turn {
+                        id: m.id.clone(),
+                        role: TranscriptRole.Assistant,
+                        label: assistant_label.clone(),
+                        subtitle: tr_clone_opt_str(m.subtitle),
+                        time_label: tr_time_label(m.timestamp, tz_offset_s),
+                        blocks,
+                        est_height: est,
+                    })
+                }
+            }
+            _ => {
+                let cleaned = tr_truncate_chars(collapse_ws(m.text), 400u64)
+                if !cleaned.is_empty() {
+                    let label = match m.title {
+                        .Some(t) if !std.text.trim(t).is_empty() => std.text.trim(t).clone(),
+                        _ => m.role.display_name(),
+                    }
+                    items.push(ChatItem.EventNote {
+                        id: m.id.clone(),
+                        label,
+                        text: cleaned,
+                        time_label: tr_time_label(m.timestamp, tz_offset_s),
+                        est_height: 36.0f32,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    items
+}
+
+@inline
+priv fn tr_is_tool_msg(m: TranscriptMessage) -> bool {
+    m.kind == TranscriptKind.ToolActivity || m.role == TranscriptRole.Tool
+}
+
+priv fn tr_time_label(ts: Option<std.time.Timestamp>, tz_offset_s: i64) -> str {
+    match ts {
+        .Some(t) => format_time_short_at(t, tz_offset_s),
+        .None => "",
+    }
+}
+
+priv fn tr_tool_entry_names(m: TranscriptMessage) -> (str, str) {
+    let raw = match m.title {
+        .Some(t) if !std.text.trim(t).is_empty() => std.text.trim(t),
+        _ => match m.subtitle {
+            .Some(s) if !std.text.trim(s).is_empty() => std.text.trim(s),
+            _ => "Tool",
+        },
+    }
+    if raw.starts_with("Tool call: ") {
+        let rest = std.text.trim(raw[11u64..])
+        if !rest.is_empty() {
+            return (rest.clone(), rest.clone())
+        }
+        return ("Tool call", "Tool call")
+    }
+    if raw.starts_with("Tool result: ") {
+        let rest = std.text.trim(raw[13u64..])
+        if !rest.is_empty() {
+            return ("${rest} (result)", rest.clone())
+        }
+        return ("Tool result", "Tool result")
+    }
+    if raw.starts_with("Tool: ") {
+        let rest = std.text.trim(raw[6u64..])
+        if !rest.is_empty() {
+            return (rest.clone(), rest.clone())
+        }
+    }
+    (raw.clone(), raw.clone())
+}
+
+priv fn tr_build_names_preview(names: [str]) -> str {
+    let n = names.len()
+    if n == 0u64 { return "Tool" }
+    let shown = if n < 4u64 { n } else { 4u64 }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..shown {
+        if i > 0u64 { out.push_str(" · ") }
+        out.push_str(names[i])
+    }
+    if n > 4u64 {
+        out.push_str(" +")
+        out.push_u64(n - 4u64)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_truncate_chars(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars { return s.clone() }
+    let boundary = char_boundary_at(s, max_chars)
+    if boundary >= s.len() { return s.clone() }
+    let cut = if max_chars > 3u64 { char_boundary_at(s, max_chars - 3u64) } else { boundary }
+    let out = std.bytes.Bytes.with_capacity(cut + 3u64)
+    let sb: [u8] = s
+    out.push_bytes(sb[0..cut])
+    out.push_str("...")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_tool_summary(text: str) -> str {
+    if text.is_empty() { return "" }
+    // Prefer the first substantive line, skipping generated boilerplate headers.
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let candidate = ""
+    while i <= len {
+        if i == len || bytes[i] == 10u8 {
+            let line_end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if line_end > start {
+                let line = std.text.trim(text[start..line_end])
+                if !line.is_empty() {
+                    let is_meta = line.starts_with("Type: ")
+                        || line.starts_with("Tool: ")
+                        || line.starts_with("ID: ")
+                        || line == "Input:"
+                        || line == "Output:"
+                        || line == "Content:"
+                        || line == "Result:"
+                        || line == "Details:"
+                        || line == "{"
+                        || line == "}"
+                        || line == "["
+                        || line == "]"
+                    if !is_meta {
+                        candidate = collapse_ws(line)
+                        if !candidate.is_empty() { break }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if candidate.is_empty() {
+        candidate = collapse_ws(text)
+    }
+    tr_truncate_chars(candidate, TR_TOOL_SUMMARY_MAX_CHARS)
+}
+
+priv fn tr_clean_inline_md(s: str) -> str {
+    let bytes: [u8] = s
+    let len = bytes.len()
+    // Fast bailout if neither '*' nor '_' appears.
+    let has_md = false
+    for i in 0..len {
+        let b = bytes[i]
+        if (b == 42u8 || b == 95u8) && i + 1u64 < len && bytes[i + 1u64] == b {
+            has_md = true
+            break
+        }
+    }
+    if !has_md { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    let in_tick = false
+    while i < len {
+        let b = bytes[i]
+        if b == 96u8 {
+            in_tick = !in_tick
+            out.push_byte(b)
+            i += 1u64
+        } else if !in_tick && (b == 42u8 || b == 95u8) && i + 1u64 < len && bytes[i + 1u64] == b {
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn tr_flush_paragraph(mut blocks: Vec<ChatBlock>, mut para_buf: std.bytes.Bytes) {
+    if para_buf.is_empty() { return }
+    let raw = std.text.from_utf8_lossy(para_buf.view_of())
+    let trimmed = std.text.trim(raw)
+    if !trimmed.is_empty() {
+        blocks.push(ChatBlock.Paragraph { text: tr_clean_inline_md(trimmed) })
+    }
+    para_buf.clear()
+}
+
+priv fn tr_flush_code(
+    mut blocks: Vec<ChatBlock>,
+    mut code_buf: std.bytes.Bytes,
+    lang: str,
+    truncated: bool,
+) {
+    if truncated {
+        if !code_buf.is_empty() {
+            code_buf.push_str("\n...")
+        } else {
+            code_buf.push_str("...")
+        }
+    }
+    let raw = std.text.from_utf8_lossy(code_buf.view_of())
+    let trimmed = tr_trim_newlines(raw)
+    if !trimmed.is_empty() {
+        blocks.push(ChatBlock.Code {
+            lang: lang.clone(),
+            text: trimmed,
+        })
+    }
+    code_buf.clear()
+}
+
+priv fn tr_trim_newlines(s: str) -> str {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    let end = bytes.len()
+    while start < end && (bytes[start] == 10u8 || bytes[start] == 13u8) {
+        start += 1u64
+    }
+    while end > start && (bytes[end - 1u64] == 10u8 || bytes[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn tr_utf8_prefix_len(s: str, max_bytes: u64) -> u64 {
+    if s.len() <= max_bytes { return s.len() }
+    let bytes: [u8] = s
+    let end = max_bytes
+    while end > 0u64 && (bytes[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn tr_parse_chat_blocks(text: str) -> Vec<ChatBlock> {
+    let blocks = Vec.new<ChatBlock>()
+    if std.text.trim(text).is_empty() { return blocks }
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let para_buf = std.bytes.Bytes.with_capacity(256u64)
+    let code_buf = std.bytes.Bytes.with_capacity(256u64)
+    let in_code = false
+    let code_lang = ""
+    let code_lines: u64 = 0u64
+    let code_truncated = false
+
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= len {
+        if i == len || bytes[i] == 10u8 {
+            let line_end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let line = text[start..line_end]
+            let trimmed = std.text.trim(line)
+            if in_code {
+                if trimmed.starts_with("```") {
+                    tr_flush_code(mut blocks, mut code_buf, code_lang, code_truncated)
+                    in_code = false
+                    code_lang = ""
+                    code_lines = 0u64
+                    code_truncated = false
+                } else if !code_truncated {
+                    if code_lines >= TR_CODE_MAX_LINES || code_buf.len() >= TR_CODE_MAX_BYTES {
+                        code_truncated = true
+                    } else {
+                        if code_lines > 0u64 { code_buf.push_byte(10u8) }
+                        let spare = if code_buf.len() < TR_CODE_MAX_BYTES {
+                            TR_CODE_MAX_BYTES - code_buf.len()
+                        } else {
+                            0u64
+                        }
+                        if line.len() <= spare {
+                            code_buf.push_str(line)
+                        } else {
+                            let take = tr_utf8_prefix_len(line, spare)
+                            if take > 0u64 {
+                                code_buf.push_str(line[0..take])
+                            }
+                            code_truncated = true
+                        }
+                        code_lines += 1u64
+                    }
+                }
+            } else if trimmed.starts_with("```") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let rest = trimmed[3u64..]
+                let close_opt: Option<u64> = try {
+                    Option<u64>.Some(rest.find("```")?)
+                } catch {
+                    std.NotFound {} => .None
+                }
+                match close_opt {
+                    .Some(ix) => {
+                        let inline_code = std.text.trim(rest[0..ix])
+                        if !inline_code.is_empty() {
+                            blocks.push(ChatBlock.Code {
+                                lang: "",
+                                text: inline_code.clone(),
+                            })
+                        }
+                    }
+                    .None => {
+                        in_code = true
+                        code_lang = std.text.trim(rest).clone()
+                        code_lines = 0u64
+                        code_truncated = false
+                        code_buf.clear()
+                    }
+                }
+            } else if trimmed.is_empty() {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+            } else if trimmed.starts_with("#### ") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let htext = std.text.trim(trimmed[5u64..])
+                if !htext.is_empty() {
+                    blocks.push(ChatBlock.Heading { level: 3u8, text: tr_clean_inline_md(htext) })
+                }
+            } else if trimmed.starts_with("### ") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let htext = std.text.trim(trimmed[4u64..])
+                if !htext.is_empty() {
+                    blocks.push(ChatBlock.Heading { level: 3u8, text: tr_clean_inline_md(htext) })
+                }
+            } else if trimmed.starts_with("## ") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let htext = std.text.trim(trimmed[3u64..])
+                if !htext.is_empty() {
+                    blocks.push(ChatBlock.Heading { level: 2u8, text: tr_clean_inline_md(htext) })
+                }
+            } else if trimmed.starts_with("# ") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let htext = std.text.trim(trimmed[2u64..])
+                if !htext.is_empty() {
+                    blocks.push(ChatBlock.Heading { level: 1u8, text: tr_clean_inline_md(htext) })
+                }
+            } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let btext = std.text.trim(trimmed[2u64..])
+                if !btext.is_empty() {
+                    blocks.push(ChatBlock.Bullet { text: tr_clean_inline_md(btext) })
+                }
+            } else if trimmed.starts_with("• ") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let btext = std.text.trim(trimmed[4u64..])
+                if !btext.is_empty() {
+                    blocks.push(ChatBlock.Bullet { text: tr_clean_inline_md(btext) })
+                }
+            } else {
+                if !para_buf.is_empty() { para_buf.push_byte(10u8) }
+                para_buf.push_str(line)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    if in_code {
+        tr_flush_code(mut blocks, mut code_buf, code_lang, code_truncated)
+    }
+    tr_flush_paragraph(mut blocks, mut para_buf)
+
+    if blocks.len() == 0u64 {
+        let trimmed = std.text.trim(text)
+        if !trimmed.is_empty() {
+            blocks.push(ChatBlock.Paragraph { text: trimmed.clone() })
+        }
+    }
+    blocks
+}
+
+priv fn tr_est_wrapped_lines(text: str, chars_per_line: u64) -> f32 {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    if len == 0u64 { return 1.0f32 }
+    let lines: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= len {
+        if i == len || bytes[i] == 10u8 {
+            let line_len = i - start
+            let wrapped = if line_len == 0u64 {
+                1u64
+            } else {
+                (line_len + chars_per_line - 1u64) / chars_per_line
+            }
+            lines += wrapped
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if lines == 0u64 { 1.0f32 } else { lines.to_f32() }
+}
+
+priv fn tr_count_lines(text: str) -> f32 {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    if len == 0u64 { return 1.0f32 }
+    let lines: u64 = 1u64
+    for i in 0..len {
+        if bytes[i] == 10u8 { lines += 1u64 }
+    }
+    lines.to_f32()
+}
+
+priv fn tr_estimate_turn_height(blocks: [ChatBlock]) -> f32 {
+    let h: f32 = 48.0f32
+    for i in 0..blocks.len() {
+        match blocks[i] {
+            ChatBlock.Heading { level, text } => {
+                let lh: f32 = if level == 1u8 { 26.0f32 } else { 22.0f32 }
+                h += tr_est_wrapped_lines(text, 56u64) * lh + 10.0f32
+            }
+            ChatBlock.Paragraph { text } => {
+                h += tr_est_wrapped_lines(text, 74u64) * 20.0f32 + 10.0f32
+            }
+            ChatBlock.Bullet { text } => {
+                h += tr_est_wrapped_lines(text, 70u64) * 20.0f32 + 6.0f32
+            }
+            ChatBlock.Code { lang, text } => {
+                let header: f32 = if !lang.is_empty() { 22.0f32 } else { 8.0f32 }
+                h += header + tr_count_lines(text) * 17.0f32 + 20.0f32
+            }
+        }
+    }
+    if h < 68.0f32 { 68.0f32 } else { h }
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers (zero-clone view inspection!)
+// ---------------------------------------------------------------------------
+
+priv fn tr_clone_opt_str(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(x) => .Some(x.clone()),
+        .None => .None,
+    }
+}
+
+priv fn tr_clean_opt(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(x) => clean_text(x),
+        .None => .None,
+    }
+}
+
+priv fn tr_has_key(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn tr_str_any(v: std.json.Value, keys: [str]) -> Option<str> {
+    for i in 0..keys.len() {
+        match json_str(v, keys[i]) {
+            .Some(s) => return .Some(s),
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn tr_first_str_or(v: std.json.Value, keys: [str], fallback: str) -> str {
+    for i in 0..keys.len() {
+        match json_str(v, keys[i]) {
+            .Some(s) => return s,
+            .None => {}
+        }
+    }
+    fallback.clone()
+}
+
+priv fn tr_nested_field_str(v: std.json.Value, outer: str, key: str) -> Option<str> {
+    match v.get_view(outer) {
+        .Some(obj) => json_str(obj, key),
+        .None => .None,
+    }
+}
+
+priv fn tr_seq_id(base: str, middle: str, index: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(base.len() + middle.len() + 12u64)
+    out.push_str(base)
+    out.push_str(middle)
+    out.push_u64(index)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_jsonl_fallback_id(provider: AgentProvider, index: u64) -> str {
+    let raw = provider.raw_value()
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 12u64)
+    out.push_str(raw)
+    out.push_byte(45u8) // '-'
+    out.push_u64(index)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_tail_messages(move msgs: Vec<TranscriptMessage>, max_count: u64) -> Vec<TranscriptMessage> {
+    if msgs.len() <= max_count { return msgs }
+    let start = msgs.len() - max_count
+    let out = Vec.with_capacity<TranscriptMessage>(max_count)
+    for i in start..msgs.len() {
+        out.push(msgs[i].clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Role / type normalization
+// ---------------------------------------------------------------------------
+
+priv fn tr_role(raw: Option<str>) -> TranscriptRole {
+    match raw {
+        .None => .Event,
+        .Some(value) => {
+            let r = ascii_lower(std.text.trim(value))
+            match r {
+                "user" => TranscriptRole.User,
+                "assistant" => TranscriptRole.Assistant,
+                "tool" => TranscriptRole.Tool,
+                "tool_result" => TranscriptRole.Tool,
+                "tool-result" => TranscriptRole.Tool,
+                "tool-call" => TranscriptRole.Tool,
+                "toolcall" => TranscriptRole.Tool,
+                "toolresult" => TranscriptRole.Tool,
+                "tool_use" => TranscriptRole.Tool,
+                "tool-use" => TranscriptRole.Tool,
+                "tool_started" => TranscriptRole.Tool,
+                "tool_completed" => TranscriptRole.Tool,
+                "tool-started" => TranscriptRole.Tool,
+                "tool-completed" => TranscriptRole.Tool,
+                "system" => TranscriptRole.System,
+                _ => TranscriptRole.Event,
+            }
+        }
+    }
+}
+
+priv fn tr_normalized_type(v: std.json.Value) -> str {
+    let raw = json_str(v, "type") ?? ""
+    if raw.is_empty() { return "" }
+    let lowered = ascii_lower(std.text.trim(raw))
+    std.text.replace(lowered, "_", "-")
+}
+
+priv fn tr_should_skip_content_block(v: std.json.Value) -> bool {
+    let t = tr_normalized_type(v)
+    t == "thinking" || t == "step-start" || t == "step-finish"
+}
+
+priv fn tr_is_tool_object(v: std.json.Value) -> bool {
+    let t = tr_normalized_type(v)
+    if t == "tool-use" || t == "tool-result" || t == "tool-call" || t == "toolcall" || t == "toolresult" || t == "tool" || t == "patch" || t == "file" {
+        return true
+    }
+    if t.starts_with("tool-") || t.starts_with("tool_") { return true }
+    tr_has_key(v, "tool_calls") || tr_has_key(v, "rawInput") || tr_has_key(v, "rawOutput") || tr_has_key(v, "toolUseID") || tr_has_key(v, "toolCallId") || tr_has_key(v, "tool_call_id")
+}
+
+// ---------------------------------------------------------------------------
+// Budgeted JSON pretty printing (Bytes buffer + bulk push_bytes spans, zero subtree clones)
+// ---------------------------------------------------------------------------
+
+priv fn tr_quote_string_into(mut out: std.bytes.Bytes, mut truncated: bool, s: str, max_out: u64) {
+    if truncated || out.len() >= max_out {
+        truncated = true
+        return
+    }
+    out.push_byte(34u8) // '"'
+    let bytes: [u8] = s
+    let len = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let pending = i - start
+        if out.len() + pending >= max_out {
+            let spare = if out.len() < max_out { max_out - out.len() } else { 0u64 }
+            let end = start + spare
+            if end > len { end = len }
+            while end > start && end < len && (bytes[end] & 0xC0u8) == 0x80u8 {
+                end -= 1u64
+            }
+            if end > start {
+                out.push_bytes(bytes[start..end])
+            }
+            truncated = true
+            return
+        }
+        let b = bytes[i]
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            if i > start {
+                out.push_bytes(bytes[start..i])
+            }
+            if out.len() + 2u64 > max_out {
+                truncated = true
+                return
+            }
+            if b == 34u8 {
+                out.push_str("\\\"")
+            } else if b == 92u8 {
+                out.push_str("\\\\")
+            } else if b == 10u8 {
+                out.push_str("\\n")
+            } else if b == 13u8 {
+                out.push_str("\\r")
+            } else {
+                out.push_str("\\t")
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < len {
+        let rem = len - start
+        if out.len() + rem > max_out {
+            let spare = if out.len() < max_out { max_out - out.len() } else { 0u64 }
+            let end = start + spare
+            if end > len { end = len }
+            while end > start && end < len && (bytes[end] & 0xC0u8) == 0x80u8 {
+                end -= 1u64
+            }
+            if end > start {
+                out.push_bytes(bytes[start..end])
+            }
+            truncated = true
+            return
+        }
+        out.push_bytes(bytes[start..len])
+    }
+    if out.len() < max_out {
+        out.push_byte(34u8) // '"'
+    } else {
+        truncated = true
+    }
+}
+
+priv fn tr_quote_string(s: str) -> str {
+    let cap = if s.len() + 2u64 < TR_PRETTY_MAX_BYTES { s.len() + 2u64 } else { TR_PRETTY_MAX_BYTES }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let truncated = false
+    tr_quote_string_into(mut out, mut truncated, s, TR_PRETTY_MAX_BYTES)
+    if truncated { out.push_str("...") }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_indent_into(mut out: std.bytes.Bytes, mut truncated: bool, depth: u64, max_out: u64) {
+    let d = if depth > 16u64 { 16u64 } else { depth }
+    let spaces = d * 2u64
+    if out.len() + spaces > max_out {
+        truncated = true
+        return
+    }
+    let i: u64 = 0u64
+    while i < d {
+        out.push_str("  ")
+        i += 1u64
+    }
+}
+
+priv fn tr_push_budgeted(mut out: std.bytes.Bytes, mut truncated: bool, s: str, max_out: u64) {
+    if truncated || out.len() >= max_out {
+        truncated = true
+        return
+    }
+    let spare = max_out - out.len()
+    if s.len() <= spare {
+        out.push_str(s)
+    } else {
+        let take = tr_utf8_prefix_len(s, spare)
+        if take > 0u64 {
+            out.push_str(s[0..take])
+        }
+        truncated = true
+    }
+}
+
+priv fn tr_pretty_json_into(
+    mut out: std.bytes.Bytes,
+    mut truncated: bool,
+    v: std.json.Value,
+    depth: u64,
+    max_out: u64,
+) {
+    if truncated || out.len() >= max_out {
+        truncated = true
+        return
+    }
+    match v {
+        std.json.Value.Null => {
+            tr_push_budgeted(mut out, mut truncated, "null", max_out)
+        }
+        std.json.Value.Bool { value } => {
+            tr_push_budgeted(mut out, mut truncated, if value { "true" } else { "false" }, max_out)
+        }
+        std.json.Value.Number { value } => {
+            tr_push_budgeted(mut out, mut truncated, value.text, max_out)
+        }
+        std.json.Value.Str { value } => {
+            tr_quote_string_into(mut out, mut truncated, value, max_out)
+        }
+        std.json.Value.List { items } => {
+            let xs = std.buf.view_of(items)
+            if xs.len() == 0u64 {
+                tr_push_budgeted(mut out, mut truncated, "[]", max_out)
+            } else {
+                tr_push_budgeted(mut out, mut truncated, "[\n", max_out)
+                for i in 0..xs.len() {
+                    if truncated || out.len() >= max_out {
+                        truncated = true
+                        return
+                    }
+                    tr_indent_into(mut out, mut truncated, depth + 1u64, max_out)
+                    tr_pretty_json_into(mut out, mut truncated, xs[i], depth + 1u64, max_out)
+                    if truncated { return }
+                    if i + 1u64 < xs.len() {
+                        tr_push_budgeted(mut out, mut truncated, ",\n", max_out)
+                    } else {
+                        tr_push_budgeted(mut out, mut truncated, "\n", max_out)
+                    }
+                }
+                if truncated { return }
+                tr_indent_into(mut out, mut truncated, depth, max_out)
+                tr_push_budgeted(mut out, mut truncated, "]", max_out)
+            }
+        }
+        std.json.Value.Object { keys, values } => {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            if ks.len() == 0u64 {
+                tr_push_budgeted(mut out, mut truncated, "{}", max_out)
+            } else {
+                tr_push_budgeted(mut out, mut truncated, "{\n", max_out)
+                for i in 0..ks.len() {
+                    if truncated || out.len() >= max_out {
+                        truncated = true
+                        return
+                    }
+                    tr_indent_into(mut out, mut truncated, depth + 1u64, max_out)
+                    tr_quote_string_into(mut out, mut truncated, ks[i], max_out)
+                    if truncated { return }
+                    tr_push_budgeted(mut out, mut truncated, ": ", max_out)
+                    tr_pretty_json_into(mut out, mut truncated, vs[i], depth + 1u64, max_out)
+                    if truncated { return }
+                    if i + 1u64 < ks.len() {
+                        tr_push_budgeted(mut out, mut truncated, ",\n", max_out)
+                    } else {
+                        tr_push_budgeted(mut out, mut truncated, "\n", max_out)
+                    }
+                }
+                if truncated { return }
+                tr_indent_into(mut out, mut truncated, depth, max_out)
+                tr_push_budgeted(mut out, mut truncated, "}", max_out)
+            }
+        }
+    }
+}
+
+priv fn tr_pretty_json(v: std.json.Value, depth: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let truncated = false
+    tr_pretty_json_into(mut out, mut truncated, v, depth, TR_PRETTY_MAX_BYTES)
+    if truncated {
+        out.push_str("...")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_formatted(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => {
+            if value.len() > TR_RAW_FIELD_MAX_BYTES {
+                let take = tr_utf8_prefix_len(value, TR_RAW_FIELD_MAX_BYTES)
+                .Some(value[0..take].clone())
+            } else {
+                .Some(value.clone())
+            }
+        }
+        std.json.Value.Number { value } => .Some(value.text.clone()),
+        std.json.Value.Bool { value } => {
+            if value { return .Some("true") }
+            .Some("false")
+        }
+        std.json.Value.Null => .None,
+        _ => {
+            let pretty = tr_pretty_json(v, 0u64)
+            if pretty.is_empty() { return .None }
+            .Some(pretty)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Content extraction (inspects view Value directly, zero deep clones)
+// ---------------------------------------------------------------------------
+
+priv fn tr_text_content_item(v: std.json.Value) -> Option<str> {
+    if !v.is_object() { return .None }
+    match json_str(v, "text") {
+        .Some(s) => return tr_clean_opt(.Some(s)),
+        .None => {}
+    }
+    match json_str(v, "thinking") {
+        .Some(s) => return tr_clean_opt(.Some(s)),
+        .None => {}
+    }
+    match json_str(v, "value") {
+        .Some(s) => return tr_clean_opt(.Some(s)),
+        .None => {}
+    }
+    let tool_name: Option<str> = match json_str(v, "toolName") {
+        .Some(n) => .Some(n),
+        .None => json_str(v, "name"),
+    }
+    match tool_name {
+        .Some(n) => return .Some("Tool: ${n}"),
+        .None => {}
+    }
+    let ty = json_str(v, "type") ?? ""
+    if ty == "tool_result" {
+        match v.get_view("content") {
+            .Some(content) => {
+                match tr_text_content(content) {
+                    .Some(s) => return .Some(s),
+                    .None => {}
+                }
+                match value_as_str(content) {
+                    .Some(s) => return .Some(s),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        return .Some("Tool result")
+    }
+    match v.get_view("input") {
+        .Some(inp) => {
+            let pretty = tr_pretty_json(inp, 0u64)
+            if !pretty.is_empty() { return .Some(pretty) }
+        }
+        .None => {}
+    }
+    match v.get_view("output") {
+        .Some(out) => {
+            match json_str(out, "value") {
+                .Some(s) => return .Some(s),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn tr_text_content(v: std.json.Value) -> Option<str> {
+    if v.is_array() {
+        let n = v.len()
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        let count: u64 = 0u64
+        for i in 0..n {
+            let item = match v.at_view(i) {
+                .Some(child) => child,
+                .None => continue,
+            }
+            match tr_text_content_item(item) {
+                .Some(s) => {
+                    if count > 0u64 { out.push_str("\n\n") }
+                    out.push_str(s)
+                    count += 1u64
+                }
+                .None => {}
+            }
+        }
+        if count == 0u64 { return .None }
+        return .Some(std.bytes.Bytes.into_str_lossy(move out))
+    }
+    if v.is_object() {
+        match json_str(v, "text") {
+            .Some(s) => return .Some(s),
+            .None => {}
+        }
+        return json_str(v, "value")
+    }
+    match v {
+        std.json.Value.Str { value } => {
+            let t = std.text.trim(value)
+            if t.is_empty() { return .None }
+            .Some(t.clone())
+        }
+        _ => .None,
+    }
+}
+
+priv fn tr_chat_text(v: std.json.Value) -> Option<str> {
+    if tr_is_tool_object(v) || tr_should_skip_content_block(v) { return .None }
+    match json_str(v, "text") {
+        .Some(s) => return .Some(s),
+        .None => {}
+    }
+    match json_str(v, "value") {
+        .Some(s) => return .Some(s),
+        .None => {}
+    }
+    match v.get_view("content") {
+        .Some(content) => {
+            match tr_text_content(content) {
+                .Some(s) => return .Some(s),
+                .None => {}
+            }
+            match value_as_str(content) {
+                .Some(s) => return .Some(s),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    json_str(v, "message")
+}
+
+// ---------------------------------------------------------------------------
+// Tool activity messages
+// ---------------------------------------------------------------------------
+
+priv fn tr_append_line(mut lines: Vec<str>, label: str, value: Option<str>) {
+    match value {
+        .Some(raw) => {
+            match clean_text(raw) {
+                .Some(cleaned) => {
+                    let line = "${label}: ${cleaned}"
+                    lines.push(move line)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn tr_append_formatted_line(mut lines: Vec<str>, label: str, value: std.json.Value) {
+    match tr_formatted(value) {
+        .Some(formatted) => {
+            match clean_text(formatted) {
+                .Some(cleaned) => {
+                    let line = "${label}:\n${cleaned}"
+                    lines.push(move line)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn tr_append_json_line(mut lines: Vec<str>, label: str, v: std.json.Value, keys: [str]) {
+    for i in 0..keys.len() {
+        match v.get_view(keys[i]) {
+            .Some(child) => {
+                tr_append_formatted_line(mut lines, label, child)
+                return
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn tr_append_nested_or_direct(mut lines: Vec<str>, label: str, v: std.json.Value, outer: str, key: str) {
+    match v.get_view(outer) {
+        .Some(obj) => match obj.get_view(key) {
+            .Some(child) => {
+                tr_append_formatted_line(mut lines, label, child)
+                return
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    match v.get_view(key) {
+        .Some(child) => tr_append_formatted_line(mut lines, label, child),
+        .None => {}
+    }
+}
+
+priv fn tr_ascii_upper(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = s.byte(0u64)
+    if b >= 97u8 && b <= 122u8 {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(b - 32u8)
+        if s.len() > 1u64 {
+            out.push_str(s[1..s.len()])
+        }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    s.clone()
+}
+
+priv fn tr_capitalize_words(s: str) -> str {
+    let parts = std.text.split(s, " ")
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_byte(32u8) }
+        if parts[i].is_empty() { continue }
+        out.push_str(tr_ascii_upper(parts[i]))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tr_tool_type_display(ty: Option<str>) -> Option<str> {
+    match ty {
+        .Some(raw) => {
+            let t = std.text.trim(raw)
+            if t.is_empty() { return .None }
+            let spaced = std.text.replace(t, "-", " ")
+            .Some(tr_capitalize_words(spaced))
+        }
+        .None => .None,
+    }
+}
+
+priv fn tr_tool_title(ty: Option<str>, name: Option<str>, tool_id: Option<str>, fallback_title: Option<str>) -> str {
+    let label: str = match name {
+        .Some(n) => n.clone(),
+        .None => match tool_id {
+            .Some(id) => id.clone(),
+            .None => "",
+        },
+    }
+    let ty_text: str = match ty {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    if ty_text.contains("result") {
+        if label.is_empty() { return "Tool result" }
+        return "Tool result: ${label}"
+    }
+    if ty_text.contains("use") || ty_text.contains("call") {
+        if label.is_empty() { return "Tool call" }
+        return "Tool call: ${label}"
+    }
+    if ty_text == "patch" { return "Patch" }
+    if ty_text == "file" { return "File" }
+    if !label.is_empty() {
+        let prefix: str = match fallback_title {
+            .Some(f) => f.clone(),
+            .None => "Tool",
+        }
+        return "${prefix}: ${label}"
+    }
+    match fallback_title {
+        .Some(f) => f.clone(),
+        .None => "Tool activity",
+    }
+}
+
+priv fn tr_tool_activity_message(v: std.json.Value, id: str, timestamp: Option<std.time.Timestamp>, fallback_title: Option<str>) -> TranscriptMessage {
+    let ty = tr_normalized_type(v)
+    let name = tr_str_any(v, ["name", "toolName", "tool", "kind"])
+    let tool_id = tr_str_any(v, ["id", "call_id", "toolUseID", "tool_use_id", "toolCallId", "tool_call_id", "callID"])
+
+    let status: Option<str> = match json_str(v, "status") {
+        .Some(s) => .Some(s),
+        .None => match tr_nested_field_str(v, "run", "status") {
+            .Some(s) => .Some(s),
+            .None => tr_nested_field_str(v, "state", "status"),
+        },
+    }
+
+    let lines = Vec.new<str>()
+    let type_display = tr_tool_type_display(.Some(ty.clone()))
+    tr_append_line(mut lines, "Type", type_display)
+    let tool_value: Option<str> = if name is .None {
+        tr_clone_opt_str(tool_id)
+    } else {
+        tr_clone_opt_str(name)
+    }
+    tr_append_line(mut lines, "Tool", tool_value)
+    tr_append_line(mut lines, "Status", status)
+    tr_append_line(mut lines, "ID", tr_clone_opt_str(tool_id))
+
+    tr_append_json_line(mut lines, "Input", v, ["input", "arguments", "rawInput"])
+    tr_append_json_line(mut lines, "Output", v, ["output", "rawOutput"])
+    match v.get_view("content") {
+        .Some(content) => tr_append_formatted_line(mut lines, "Content", content),
+        .None => {}
+    }
+    tr_append_nested_or_direct(mut lines, "Result", v, "run", "result")
+    tr_append_nested_or_direct(mut lines, "Error", v, "run", "error")
+    tr_append_nested_or_direct(mut lines, "Reason", v, "run", "reason")
+    if lines.len() == 0u64 {
+        tr_append_formatted_line(mut lines, "Details", v)
+    }
+    let joined_buf = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0..lines.len() {
+        if i > 0u64 { joined_buf.push_str("\n\n") }
+        joined_buf.push_str(lines[i])
+    }
+    let text = clean_text(std.bytes.Bytes.into_str_lossy(move joined_buf)) ?? ""
+    let title = tr_tool_title(.Some(ty), name, tool_id, fallback_title)
+    TranscriptMessage {
+        id: id.clone(),
+        role: TranscriptRole.Tool,
+        text,
+        timestamp,
+        subtitle: .None,
+        kind: TranscriptKind.ToolActivity,
+        title: .Some(title),
+    }
+}
+
+priv fn tr_plain_message(id: str, role: TranscriptRole, text: str, timestamp: Option<std.time.Timestamp>, subtitle: Option<str>) -> TranscriptMessage {
+    TranscriptMessage {
+        id: id.clone(),
+        role,
+        text: text.clone(),
+        timestamp,
+        subtitle: tr_clone_opt_str(subtitle),
+        kind: TranscriptKind.Chat,
+        title: .None,
+    }
+}
+
+priv fn tr_tool_activity_messages(mut out: Vec<TranscriptMessage>, content: std.json.Value, id_base: str, timestamp: Option<std.time.Timestamp>, fallback_title: str) {
+    if content.is_array() {
+        let n = content.len()
+        for i in 0..n {
+            let item = match content.at_view(i) {
+                .Some(child) => child,
+                .None => continue,
+            }
+            let msg_id = tr_seq_id(id_base, "-tool-", i)
+            let msg = tr_tool_activity_message(item, msg_id, timestamp, .Some(fallback_title.clone()))
+            out.push(move msg)
+        }
+        return
+    }
+    if content.is_object() {
+        let msg_id = tr_seq_id(id_base, "-tool-", 0u64)
+        let msg = tr_tool_activity_message(content, msg_id, timestamp, .Some(fallback_title.clone()))
+        out.push(move msg)
+        return
+    }
+    let raw: Option<str> = match tr_text_content(content) {
+        .Some(s) => .Some(s),
+        .None => value_as_str(content),
+    }
+    let text: Option<str> = match raw {
+        .Some(s) => clean_text(s),
+        .None => .None,
+    }
+    let msg = TranscriptMessage {
+        id: id_base.clone(),
+        role: TranscriptRole.Tool,
+        text: text ?? "",
+        timestamp,
+        subtitle: .None,
+        kind: TranscriptKind.ToolActivity,
+        title: .Some(fallback_title.clone()),
+    }
+    out.push(move msg)
+}
+
+priv fn tr_transcript_messages(mut out: Vec<TranscriptMessage>, content: std.json.Value, default_role: TranscriptRole, id_base: str, timestamp: Option<std.time.Timestamp>, subtitle: Option<str>) {
+    match default_role {
+        TranscriptRole.System => return,
+        TranscriptRole.Tool => {
+            tr_tool_activity_messages(mut out, content, id_base, timestamp, "Tool activity")
+            return
+        }
+        _ => {}
+    }
+    if content.is_array() {
+        let n = content.len()
+        for i in 0..n {
+            let item = match content.at_view(i) {
+                .Some(child) => child,
+                .None => continue,
+            }
+            if tr_should_skip_content_block(item) { continue }
+            if tr_is_tool_object(item) {
+                let msg_id = tr_seq_id(id_base, "-tool-", i)
+                let msg = tr_tool_activity_message(item, msg_id, timestamp, .None)
+                out.push(move msg)
+                continue
+            }
+            match tr_chat_text(item) {
+                .Some(raw) => {
+                    match clean_text(raw) {
+                        .Some(text) => {
+                            let msg_id = tr_seq_id(id_base, "-text-", i)
+                            let msg = tr_plain_message(msg_id, default_role, text, timestamp, subtitle)
+                            out.push(move msg)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+    if content.is_object() {
+        if tr_should_skip_content_block(content) { return }
+        if tr_is_tool_object(content) {
+            let msg_id = tr_seq_id(id_base, "-tool-", 0u64)
+            let msg = tr_tool_activity_message(content, msg_id, timestamp, .None)
+            out.push(move msg)
+            return
+        }
+        match tr_chat_text(content) {
+            .Some(raw) => {
+                match clean_text(raw) {
+                    .Some(text) => {
+                        let msg = tr_plain_message(id_base, default_role, text, timestamp, subtitle)
+                        out.push(move msg)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    let raw: Option<str> = match tr_text_content(content) {
+        .Some(s) => .Some(s),
+        .None => value_as_str(content),
+    }
+    match raw {
+        .Some(s) => {
+            match clean_text(s) {
+                .Some(text) => {
+                    let msg = tr_plain_message(id_base, default_role, text, timestamp, subtitle)
+                    out.push(move msg)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers (bounded I/O only — never calls Fs.read_text!)
+// ---------------------------------------------------------------------------
+
+priv fn tr_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn tr_mtime_ns(path: str) -> i64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0i64 }
+    st.modified.ns
+}
+
+priv fn tr_timestamp_from_mtime(path: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    let ns = tr_mtime_ns(path)
+    if ns <= 0i64 { return .None }
+    .Some(std.time.Timestamp { ns })
+}
+
+priv fn tr_json_dir(dir: str) -> (Vec<str>, Vec<i64>) needs { std.sys.Fs } {
+    let paths = Vec.new<str>()
+    let mtimes = Vec.new<i64>()
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if path_extension(name) != "json" { continue }
+        let full = path_join(dir, name)
+        let mt = tr_mtime_ns(full)
+        paths.push(move full)
+        mtimes.push(mt)
+    }
+    (paths, mtimes)
+}
+
+priv fn tr_oldest_order(mtimes: [i64], limit: u64) -> Vec<u64> {
+    let n = mtimes.len()
+    let pairs = Vec.with_capacity<(u64, i64)>(n)
+    for i in 0..n {
+        pairs.push((i, mtimes[i]))
+    }
+    pairs.sort_by(|a: (u64, i64), b: (u64, i64)| -> std.Ordering {
+        if a.1 < b.1 { std.Ordering.Less }
+        else if a.1 > b.1 { std.Ordering.Greater }
+        else if a.0 < b.0 { std.Ordering.Less }
+        else if a.0 > b.0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let count = if pairs.len() < limit { pairs.len() } else { limit }
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        order.push(pairs[i].0)
+    }
+    order
+}
+
+// ---------------------------------------------------------------------------
+// JSONL transcripts (Claude, Factory, Pi, CommandCode, Grok)
+// ---------------------------------------------------------------------------
+
+priv fn tr_load_grok(s: AgentSession) -> LoadedTranscript needs { std.sys.Fs } {
+    let first_path = path_join(s.source_path, "chat_history.jsonl")
+    let first = tr_load_jsonl(first_path, AgentProvider.Grok)
+    if first.messages.len() > 0u64 { return first }
+    let second_path = path_join(s.source_path, "events.jsonl")
+    let second = tr_load_jsonl(second_path, AgentProvider.Grok)
+    if second.messages.len() > 0u64 || second.source_bytes > 0u64 { return second }
+    first
+}
+
+priv fn tr_jsonl_line_may_match(line: str, provider: AgentProvider) -> bool {
+    match provider {
+        AgentProvider.Claude => line.contains("\"message\""),
+        AgentProvider.Pi => line.contains("\"message\""),
+        AgentProvider.Factory => line.contains("\"message\""),
+        AgentProvider.CommandCode => line.contains("\"role\""),
+        _ => true,
+    }
+}
+
+priv fn tr_load_jsonl(path: str, provider: AgentProvider) -> LoadedTranscript needs { std.sys.Fs } {
+    let tail = match read_file_tail_lines(path, TR_JSONL_TAIL_BYTES) {
+        .Some(t) => t,
+        .None => return loaded_empty(),
+    }
+    let out = Vec.new<TranscriptMessage>()
+    if tail.text.is_empty() {
+        return LoadedTranscript {
+            messages: out,
+            truncated_large_file: tail.truncated,
+            source_bytes: tail.file_size,
+        }
+    }
+    let bytes: [u8] = tail.text
+    let total = bytes.len()
+    let line_index: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= total {
+        if i == total || bytes[i] == 10u8 {
+            let line_end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if line_end > start {
+                let line = tail.text[start..line_end]
+                if tr_jsonl_line_may_match(line, provider) {
+                    let fallback = tr_jsonl_fallback_id(provider, line_index)
+                    tr_jsonl_line(mut out, line, provider, fallback)
+                }
+                line_index += 1u64
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let messages = tr_tail_messages(move out, TR_MAX_MESSAGES)
+    LoadedTranscript {
+        messages,
+        truncated_large_file: tail.truncated,
+        source_bytes: tail.file_size,
+    }
+}
+
+priv fn tr_jsonl_line(mut out: Vec<TranscriptMessage>, line: str, provider: AgentProvider, fallback_id: str) {
+    let trimmed = std.text.trim(line)
+    if trimmed.is_empty() { return }
+    let object = match json_parse_text(trimmed) {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !object.is_object() { return }
+    match provider {
+        AgentProvider.Pi => tr_jsonl_pi_factory(mut out, object, fallback_id),
+        AgentProvider.Factory => tr_jsonl_pi_factory(mut out, object, fallback_id),
+        AgentProvider.Claude => tr_jsonl_claude(mut out, object, fallback_id),
+        AgentProvider.CommandCode => tr_jsonl_commandcode(mut out, object, fallback_id),
+        AgentProvider.Grok => tr_generic_json(mut out, object, fallback_id),
+        AgentProvider.Codex => tr_generic_json(mut out, object, fallback_id),
+        _ => {}
+    }
+}
+
+priv fn tr_jsonl_pi_factory(mut out: Vec<TranscriptMessage>, object: std.json.Value, fallback_id: str) {
+    let type_ok = match json_str(object, "type") {
+        .Some(t) => t == "message",
+        .None => false,
+    }
+    if !type_ok { return }
+    let message = match object.get_view("message") {
+        .Some(m) => m,
+        .None => return,
+    }
+    if !message.is_object() { return }
+    let role = tr_role(json_str(message, "role"))
+    let id_base = tr_first_str_or(object, ["id"], fallback_id)
+    let timestamp = json_date(object, "timestamp")
+    let subtitle = json_str(message, "model")
+    match message.get_view("content") {
+        .Some(content) => tr_transcript_messages(mut out, content, role, id_base, timestamp, subtitle),
+        .None => {}
+    }
+}
+
+priv fn tr_jsonl_claude(mut out: Vec<TranscriptMessage>, object: std.json.Value, fallback_id: str) {
+    let message = match object.get_view("message") {
+        .Some(m) => m,
+        .None => return,
+    }
+    if !message.is_object() { return }
+    let role_raw: Option<str> = match json_str(message, "role") {
+        .Some(r) => .Some(r),
+        .None => json_str(object, "type"),
+    }
+    let role = tr_role(role_raw)
+    if role == TranscriptRole.Event { return }
+    let id_base = tr_first_str_or(object, ["uuid", "id"], fallback_id)
+    let timestamp = json_date(object, "timestamp")
+    let subtitle: Option<str> = match json_str(message, "model") {
+        .Some(m) => .Some(m),
+        .None => json_str(object, "model"),
+    }
+    match message.get_view("content") {
+        .Some(content) => tr_transcript_messages(mut out, content, role, id_base, timestamp, subtitle),
+        .None => {}
+    }
+}
+
+priv fn tr_jsonl_commandcode(mut out: Vec<TranscriptMessage>, object: std.json.Value, fallback_id: str) {
+    let role = tr_role(json_str(object, "role"))
+    if role == TranscriptRole.Event { return }
+    let id_base = tr_first_str_or(object, ["id"], fallback_id)
+    let timestamp = json_date(object, "timestamp")
+    let subtitle = json_str(object, "gitBranch")
+    match object.get_view("content") {
+        .Some(content) => tr_transcript_messages(mut out, content, role, id_base, timestamp, subtitle),
+        .None => {}
+    }
+}
+
+priv fn tr_generic_json(mut out: Vec<TranscriptMessage>, object: std.json.Value, fallback_id: str) {
+    let id_base = tr_first_str_or(object, ["id"], fallback_id)
+    let timestamp = json_date(object, "timestamp")
+    let subtitle = json_str(object, "type")
+    if tr_is_tool_object(object) {
+        let tool_msg_id = tr_seq_id(id_base, "-tool-", 0u64)
+        let msg = tr_tool_activity_message(object, tool_msg_id, timestamp, .None)
+        out.push(move msg)
+    }
+    let role_raw: Option<str> = match json_str(object, "role") {
+        .Some(r) => .Some(r),
+        .None => json_str(object, "type"),
+    }
+    let role = tr_role(role_raw)
+    if role != TranscriptRole.System && role != TranscriptRole.Tool {
+        let content_keys: [str; 3] = ["content", "message", "text"]
+        for ki in 0..content_keys.len() {
+            match object.get_view(content_keys[ki]) {
+                .Some(content) => {
+                    tr_transcript_messages(mut out, content, role, id_base, timestamp, subtitle)
+                    break
+                }
+                .None => {}
+            }
+        }
+    }
+    match object.get_view("tool_calls") {
+        .Some(calls) => {
+            if calls.is_array() {
+                let n = calls.len()
+                for i in 0..n {
+                    let call = match calls.at_view(i) {
+                        .Some(child) => child,
+                        .None => continue,
+                    }
+                    let call_id = tr_seq_id(id_base, "-tool-call-", i)
+                    let msg = tr_tool_activity_message(call, call_id, timestamp, .Some("Tool call"))
+                    out.push(move msg)
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite helpers
+// ---------------------------------------------------------------------------
+
+priv fn tr_cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    match rows.cell(row, col) {
+        .Some(cell) => cell.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn tr_cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
+    match rows.cell(row, col) {
+        .Some(cell) => {
+            if cell.is_null() { return .None }
+            cell.as_f64()
+        }
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codex (direct rollout read + single-pass response_item / event_msg fallback)
+// ---------------------------------------------------------------------------
+
+priv fn tr_load_codex(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
+    if ends_with_ignore_ascii_case(s.source_path, ".jsonl") && tr_path_exists(s.source_path) {
+        return tr_load_codex_rollout(s.source_path)
+    }
+    match tr_codex_rollout_path(s.session_id) {
+        .Some(path) => tr_load_codex_rollout(path),
+        .None => loaded_empty(),
+    }
+}
+
+priv fn tr_codex_context_only(text: str) -> bool {
+    let t = std.text.trim(text)
+    if t.is_empty() { return true }
+    if t.starts_with("# AGENTS.md instructions") { return true }
+    if t.starts_with("The following is the Codex agent history") { return true }
+    if t.starts_with("<environment_context>") { return true }
+    if t.starts_with("<permissions instructions>") { return true }
+    if t.starts_with("<user_instructions>") { return true }
+    false
+}
+
+priv fn tr_codex_output_text(payload: std.json.Value) -> Option<str> {
+    match payload.get_view("output") {
+        .Some(out) => {
+            match tr_text_content(out) {
+                .Some(s) => return .Some(s),
+                .None => {}
+            }
+            match value_as_str(out) {
+                .Some(s) => return .Some(s),
+                .None => {}
+            }
+            let pretty = tr_pretty_json(out, 0u64)
+            if pretty.is_empty() { .None } else { .Some(pretty) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn tr_codex_tool_result_message(payload: std.json.Value, id: str, timestamp: Option<std.time.Timestamp>, call_names: Map<str, str>) -> Option<TranscriptMessage> {
+    let call_id = json_str(payload, "call_id") ?? ""
+    let raw = match tr_codex_output_text(payload) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let cleaned = match clean_text(raw) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let title = if call_id.is_empty() {
+        "Tool result"
+    } else {
+        match call_names.get_view(call_id) {
+            .Some(n) if !n.is_empty() => "Tool result: ${n}",
+            _ => "Tool result",
+        }
+    }
+    .Some(TranscriptMessage {
+        id: id.clone(),
+        role: TranscriptRole.Tool,
+        text: cleaned,
+        timestamp,
+        subtitle: .None,
+        kind: TranscriptKind.ToolActivity,
+        title: .Some(title),
+    })
+}
+
+priv fn tr_codex_append_content(mut out: Vec<TranscriptMessage>, content: std.json.Value, role: TranscriptRole, id_base: str, timestamp: Option<std.time.Timestamp>) {
+    if content.is_array() {
+        let n = content.len()
+        for i in 0..n {
+            let item = match content.at_view(i) {
+                .Some(child) => child,
+                .None => continue,
+            }
+            let raw = match tr_text_content_item(item) {
+                .Some(s) => s,
+                .None => tr_first_str_or(item, ["text", "value"], ""),
+            }
+            if raw.is_empty() { continue }
+            if role == TranscriptRole.User && tr_codex_context_only(raw) { continue }
+            match clean_text(raw) {
+                .Some(text) => {
+                    let msg_id = tr_seq_id(id_base, "-text-", i)
+                    out.push(tr_plain_message(msg_id, role, text, timestamp, .None))
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+    let raw = match tr_text_content(content) {
+        .Some(s) => s,
+        .None => tr_first_str_or(content, ["text", "value"], ""),
+    }
+    if raw.is_empty() { return }
+    if role == TranscriptRole.User && tr_codex_context_only(raw) { return }
+    match clean_text(raw) {
+        .Some(text) => out.push(tr_plain_message(id_base, role, text, timestamp, .None)),
+        .None => {}
+    }
+}
+
+priv fn tr_codex_response_item(mut out: Vec<TranscriptMessage>, mut call_names: Map<str, str>, payload: std.json.Value, timestamp: Option<std.time.Timestamp>, fallback_id: str) {
+    let ptype = json_str(payload, "type") ?? ""
+    if ptype == "message" || ptype == "agent_message" {
+        let raw_role = if ptype == "agent_message" {
+            "assistant"
+        } else {
+            json_str(payload, "role") ?? ""
+        }
+        let role = match ascii_lower(std.text.trim(raw_role)) {
+            "user" => TranscriptRole.User,
+            "assistant" => TranscriptRole.Assistant,
+            _ => return,
+        }
+        let id_base = tr_first_str_or(payload, ["id"], fallback_id)
+        match payload.get_view("content") {
+            .Some(content) => tr_codex_append_content(mut out, content, role, id_base, timestamp),
+            .None => {}
+        }
+        return
+    }
+    if ptype == "custom_tool_call" || ptype == "function_call" {
+        let id_base = tr_first_str_or(payload, ["id", "call_id"], fallback_id)
+        let name = json_str(payload, "name") ?? ""
+        let call_id = json_str(payload, "call_id") ?? ""
+        if !call_id.is_empty() && !name.is_empty() {
+            call_names.insert(call_id.clone(), name.clone())
+        }
+        let msg = tr_tool_activity_message(payload, id_base, timestamp, .None)
+        out.push(move msg)
+        return
+    }
+    if ptype == "custom_tool_call_output" || ptype == "function_call_output" {
+        let id_base = tr_first_str_or(payload, ["id", "call_id"], fallback_id)
+        match tr_codex_tool_result_message(payload, id_base, timestamp, call_names) {
+            .Some(msg) => out.push(move msg),
+            .None => {}
+        }
+    }
+}
+
+priv fn tr_codex_event_msg(mut fallback_out: Vec<TranscriptMessage>, object: std.json.Value, line_index: u64) {
+    let payload = match object.get_view("payload") {
+        .Some(p) => p,
+        .None => return,
+    }
+    if (json_str(payload, "type") ?? "") != "item_completed" { return }
+    let item = match payload.get_view("item") {
+        .Some(it) => it,
+        .None => return,
+    }
+    let itype = json_str(item, "type") ?? ""
+    if itype != "UserMessage" && itype != "AgentMessage" { return }
+    let role = if itype == "UserMessage" { TranscriptRole.User } else { TranscriptRole.Assistant }
+    let id_base = tr_first_str_or(item, ["id"], tr_seq_id("codex-event-", "", line_index))
+    let timestamp = json_date(object, "timestamp")
+    match item.get_view("content") {
+        .Some(content) => tr_codex_append_content(mut fallback_out, content, role, id_base, timestamp),
+        .None => {}
+    }
+}
+
+priv fn tr_load_codex_rollout(path: str) -> LoadedTranscript needs { std.sys.Fs } {
+    let tail = match read_file_tail_lines(path, TR_CODEX_TAIL_BYTES) {
+        .Some(t) => t,
+        .None => return loaded_empty(),
+    }
+    if tail.text.is_empty() {
+        return LoadedTranscript {
+            messages: Vec.new<TranscriptMessage>(),
+            truncated_large_file: tail.truncated,
+            source_bytes: tail.file_size,
+        }
+    }
+    let primary = Vec.new<TranscriptMessage>()
+    let fallback_events = Vec.new<TranscriptMessage>()
+    let call_names = Map.new<str, str>()
+    let bytes: [u8] = tail.text
+    let total = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let line_index: u64 = 0u64
+    while i <= total {
+        if i == total || bytes[i] == 10u8 {
+            let line_end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if line_end > start {
+                let line = tail.text[start..line_end]
+                // Fast substring filter skips 70%+ of non-message lines without JSON parsing.
+                let may_ri = line.contains("\"response_item\"")
+                let may_ev = !may_ri && primary.len() == 0u64 && line.contains("\"event_msg\"") && line.contains("\"item_completed\"")
+                if may_ri || may_ev {
+                    let trimmed = std.text.trim(line)
+                    if !trimmed.is_empty() {
+                        if json_parse_text(trimmed) is .Some(object) {
+                            if object.is_object() {
+                                let ty = json_str(object, "type") ?? ""
+                                if ty == "response_item" {
+                                    if object.get_view("payload") is .Some(payload) {
+                                        if payload.is_object() {
+                                            let timestamp = json_date(object, "timestamp")
+                                            let fallback = tr_seq_id("codex-", "", line_index)
+                                            tr_codex_response_item(mut primary, mut call_names, payload, timestamp, fallback)
+                                        }
+                                    }
+                                } else if ty == "event_msg" && primary.len() == 0u64 {
+                                    tr_codex_event_msg(mut fallback_events, object, line_index)
+                                }
+                            }
+                        }
+                    }
+                }
+                line_index += 1u64
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let chosen = if primary.len() > 0u64 { primary } else { fallback_events }
+    let messages = tr_tail_messages(move chosen, TR_MAX_MESSAGES)
+    LoadedTranscript {
+        messages,
+        truncated_large_file: tail.truncated,
+        source_bytes: tail.file_size,
+    }
+}
+
+priv fn tr_codex_rollout_path(session_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = home_directory()
+    let db_path = path_join(home, ".codex/state_5.sqlite")
+    if !tr_path_exists(db_path) { return .None }
+    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id.clone())]
+    let rows = try { db.query_params("SELECT rollout_path FROM threads WHERE id = ? LIMIT 1", params.view_of())? } catch { _ => return .None }
+    if rows.len() == 0u64 { return .None }
+    let path = tr_cell_str(rows, 0u64, 0u64) ?? ""
+    if path.is_empty() { return .None }
+    .Some(path)
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode (2 indexed queries + in-memory part grouping)
+// ---------------------------------------------------------------------------
+
+priv fn tr_load_opencode(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
+    let db_messages = tr_opencode_db(s)
+    if db_messages.len() > 0u64 {
+        return LoadedTranscript {
+            messages: db_messages,
+            truncated_large_file: false,
+            source_bytes: 0u64,
+        }
+    }
+    let storage_messages = tr_opencode_storage(s)
+    LoadedTranscript {
+        messages: storage_messages,
+        truncated_large_file: false,
+        source_bytes: 0u64,
+    }
+}
+
+priv fn tr_opencode_messages(mut out: Vec<TranscriptMessage>, parts: [std.json.Value], fallback: Option<str>, role: TranscriptRole, id_base: str, timestamp: Option<std.time.Timestamp>, subtitle: Option<str>) {
+    let before = out.len()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if tr_should_skip_content_block(part) { continue }
+        if tr_is_tool_object(part) {
+            let msg_id = tr_seq_id(id_base, "-tool-", i)
+            let msg = tr_tool_activity_message(part, msg_id, timestamp, .None)
+            out.push(move msg)
+            continue
+        }
+        match tr_chat_text(part) {
+            .Some(raw) => {
+                match clean_text(raw) {
+                    .Some(text) => {
+                        let msg_id = tr_seq_id(id_base, "-text-", i)
+                        let msg = tr_plain_message(msg_id, role, text, timestamp, subtitle)
+                        out.push(move msg)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if out.len() == before {
+        match fallback {
+            .Some(raw) => {
+                match clean_text(raw) {
+                    .Some(text) => {
+                        let msg = tr_plain_message(id_base, role, text, timestamp, subtitle)
+                        out.push(move msg)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn tr_opencode_db(session: AgentSession) -> Vec<TranscriptMessage> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<TranscriptMessage>()
+    let home = home_directory()
+    let db_path = path_join(home, ".local/share/opencode/opencode.db")
+    if !tr_path_exists(db_path) { return out }
+    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return out }
+    defer bsqlite.Database.close(move db)
+
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session.session_id.clone())]
+    let msg_sql = "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 140"
+    let msg_rows = try { db.query_params(msg_sql, params.view_of())? } catch { _ => return out }
+    if msg_rows.len() == 0u64 { return out }
+
+    let parts_by_msg = Map.new<str, Vec<str>>()
+    let part_sql = "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 2000"
+    let part_rows_opt: Option<bsqlite.RowSet> = try {
+        Option<bsqlite.RowSet>.Some(db.query_params(part_sql, params.view_of())?)
+    } catch {
+        _ => .None
+    }
+    if part_rows_opt is .Some(part_rows) {
+        for pr in 0..part_rows.len() {
+            let mid = tr_cell_str(part_rows, pr, 0u64) ?? ""
+            let pdata = tr_cell_str(part_rows, pr, 1u64) ?? ""
+            if mid.is_empty() || pdata.is_empty() { continue }
+            let allow = match parts_by_msg.get_view(mid) {
+                .Some(existing) => existing.len() < 40u64,
+                .None => true,
+            }
+            if allow {
+                parts_by_msg.push_entry(move mid, move pdata)
+            }
+        }
+    }
+
+    for r in 0..msg_rows.len() {
+        let message_id = tr_cell_str(msg_rows, r, 0u64) ?? ""
+        if message_id.is_empty() { continue }
+        let message_data = tr_cell_str(msg_rows, r, 2u64) ?? ""
+        if message_data.is_empty() { continue }
+        let message_obj = match json_parse_text(message_data) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !message_obj.is_object() { continue }
+        let role = tr_role(json_str(message_obj, "role"))
+        let parts = Vec.new<std.json.Value>()
+        if parts_by_msg.get_view(message_id) is .Some(raw_parts) {
+            for pi in 0..raw_parts.len() {
+                if json_parse_text(raw_parts[pi]) is .Some(pv) {
+                    parts.push(move pv)
+                }
+            }
+        }
+        let summary_title: Option<str> = match message_obj.get_view("summary") {
+            .Some(summary) => json_str(summary, "title"),
+            .None => .None,
+        }
+        let fallback: Option<str> = match tr_clone_opt_str(summary_title) {
+            .Some(s) => .Some(s),
+            .None => json_str(message_obj, "title"),
+        }
+        let created: Option<std.time.Timestamp> = match message_obj.get_view("time") {
+            .Some(tm) => json_date(tm, "created"),
+            .None => .None,
+        }
+        let timestamp: Option<std.time.Timestamp> = match created {
+            .Some(t) => .Some(t),
+            .None => match tr_cell_f64(msg_rows, r, 1u64) {
+                .Some(secs) => timestamp_from_numeric(secs),
+                .None => .None,
+            },
+        }
+        let subtitle = json_str(message_obj, "agent")
+        tr_opencode_messages(mut out, parts.view_of(), fallback, role, message_id, timestamp, subtitle)
+    }
+    out
+}
+
+priv fn tr_opencode_storage_parts(message_id: str) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<std.json.Value>()
+    let home = home_directory()
+    let base = path_join(home, ".local/share/opencode/storage/part")
+    let root = path_join(base, message_id)
+    let (paths, mtimes) = tr_json_dir(root)
+    let order = tr_oldest_order(mtimes.view_of(), 40u64)
+    for oi in 0..order.len() {
+        let path = paths[order[oi]]
+        let tail = match read_file_tail_lines(path, TR_JSONL_TAIL_BYTES) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if tail.text.is_empty() { continue }
+        match json_parse_text(tail.text) {
+            .Some(v) => {
+                if v.is_object() {
+                    out.push(move v)
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn tr_opencode_storage(session: AgentSession) -> Vec<TranscriptMessage> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<TranscriptMessage>()
+    let home = home_directory()
+    let base = path_join(home, ".local/share/opencode/storage/message")
+    let message_root = path_join(base, session.session_id)
+    let (paths, mtimes) = tr_json_dir(message_root)
+    let order = tr_oldest_order(mtimes.view_of(), 120u64)
+    for oi in 0..order.len() {
+        let message_url = paths[order[oi]]
+        let tail = match read_file_tail_lines(message_url, TR_JSONL_TAIL_BYTES) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if tail.text.is_empty() { continue }
+        let object = match json_parse_text(tail.text) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !object.is_object() { continue }
+        let stem = file_stem(file_name(message_url))
+        let message_id = tr_first_str_or(object, ["id"], stem)
+        let role = tr_role(json_str(object, "role"))
+        let parts = tr_opencode_storage_parts(message_id)
+        let summary_title: Option<str> = match object.get_view("summary") {
+            .Some(summary) => json_str(summary, "title"),
+            .None => .None,
+        }
+        let fallback: Option<str> = match tr_clone_opt_str(summary_title) {
+            .Some(s) => .Some(s),
+            .None => json_str(object, "title"),
+        }
+        let created: Option<std.time.Timestamp> = match object.get_view("time") {
+            .Some(tm) => json_date(tm, "created"),
+            .None => .None,
+        }
+        let timestamp: Option<std.time.Timestamp> = match created {
+            .Some(t) => .Some(t),
+            .None => tr_timestamp_from_mtime(message_url),
+        }
+        let subtitle = json_str(object, "agent")
+        tr_opencode_messages(mut out, parts.view_of(), fallback, role, message_id, timestamp, subtitle)
+    }
+    out
+}

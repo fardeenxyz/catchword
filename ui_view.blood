@@ -1,0 +1,50 @@
+namespace sessionfinder
+
+pub fn sidebar_list_id() -> ui.Id {
+    ui.key("root").child("shell").child("sidebar").child("session-list")
+}
+
+pub fn chat_list_id() -> ui.Id {
+    ui.key("root").child("shell").child("main").child("chat-wrap").child("chat-list")
+}
+
+// ---------------------------------------------------------------------------
+// Root View
+// ---------------------------------------------------------------------------
+
+pub fn draw(_id: u64, state: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(tk_content()) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        // Window keyboard shortcuts
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.SelectPrev)
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.SelectNext)
+        v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods { cmd: true }, Msg.ToggleDrawer)
+        v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true }, Msg.Refresh)
+        v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.ResumeTab)
+        v.key(ui.KeyIn.Enter, ui.Mods { cmd: true, shift: true }, Msg.ResumeWindow)
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, Msg.CopyCommand)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
+
+        // Sidebar, divider, detail pane
+        v.row("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            draw_sidebar(state, mut v)
+            let div_st = v.style(ui.Style { bg: .Some(tk_hairline()) })
+            v.rect("shell-div", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: div_st })
+            v.col("main", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                match state.selected_index {
+                    .Some(ix) if ix < state.sessions.len() => {
+                        draw_detail_header(state, mut v, ix)
+                        draw_chat_pane(state, mut v, ix)
+                    }
+                    _ => draw_empty_detail(state, mut v),
+                }
+            })
+        })
+
+        // Session info and actions menu, both closed by default
+        draw_header_overlays(state, mut v)
+
+        // Above the overlays so a result shows even while one is open
+        draw_toasts(state, mut v)
+    })
+}

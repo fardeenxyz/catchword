@@ -1,0 +1,163 @@
+namespace sessionfinder
+
+// Zero-poll, event-driven Blood desktop entry point:
+//   - Instant window open with a plain title bar over full-size content
+//   - Non-blocking Unix socket pair (`Shell.fd`) wakes UI only when workers emit events
+//   - 4 parallel background worker lanes (scanner, transcript, search, action)
+//   - One-time GPU upload of all 7 SVG provider brand logos via `Runner.take_slot`
+//   - Measured height feedback into `sidebar_vlist` and `chat_vlist` via `VList.measured`
+
+fn shell(s: AppState, mut sh: ui.app.Shell<u64, Msg>) {
+    sh.window_with(0u64, "SessionFinder", ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard {
+            initial_size: ui.Size { w: 1440.0, h: 900.0 }
+            min: .Some(ui.Size { w: 1020.0, h: 680.0 })
+        }
+        theme: ui.tokens.Theme.Dark
+    })
+    sh.on_change(|info: ui.WindowInfo| Msg.WindowResized { w: info.w, h: info.h })
+    if s.wake_r_raw >= 0i32 {
+        sh.fd(s.wake_r_raw, Msg.WorkerEvents)
+    }
+    sh.every("clock", std.time.millis(60_000i64), Msg.ClockTick)
+    if !s.toasts.is_empty() {
+        sh.every("toast", std.time.millis(250i64), Msg.ToastTick)
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Env.Snapshot,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+    } {
+        let (wake_r, wake_w) = try {
+            std.sys.Unix.pair_nonblocking()?
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        defer std.os.close_quiet(move wake_r)
+        defer std.os.close_quiet(move wake_w)
+        let wake_r_raw = wake_r.borrow().raw_fd()
+        let wake_w_raw = wake_w.borrow().raw_fd()
+
+        // 4 command channels + 1 unbounded event channel to the UI.
+        let scan_ch = std.sync.Channel.new<ScanCmd>(64u64)
+        let scan_sink = scan_ch.sink()
+
+        let tr_ch = std.sync.Channel.new<TranscriptCmd>(64u64)
+        let tr_sink = tr_ch.sink()
+
+        let search_ch = std.sync.Channel.new<SearchCmd>(64u64)
+        let search_sink = search_ch.sink()
+
+        let action_ch = std.sync.Channel.new<ActionCmd>(32u64)
+        let action_sink = action_ch.sink()
+
+        let events_ch = std.sync.Channel.new<WorkerEvent>(0u64)
+        let ev_sink = events_ch.sink()
+
+        defer std.sync.Sink.release(move scan_sink)
+        defer std.sync.Sink.release(move tr_sink)
+        defer std.sync.Sink.release(move search_sink)
+        defer std.sync.Sink.release(move action_sink)
+        defer std.sync.Sink.release(move ev_sink)
+        defer std.sync.Channel.release(move scan_ch)
+        defer std.sync.Channel.release(move tr_ch)
+        defer std.sync.Channel.release(move search_ch)
+        defer std.sync.Channel.release(move action_ch)
+        defer std.sync.Channel.release(move events_ch)
+
+        // Instant startup: zero blocking catalog JSON/SQLite parse on main thread.
+        let now_ns = std.time.wall_ns()
+        let tz = local_offset_seconds(std.time.Timestamp { ns: now_ns })
+        let ghostty_ok = ghostty_installed()
+
+        let state = AppState {
+            now_ns,
+            tz_offset_s: tz,
+            ghostty_available: ghostty_ok,
+            wake_r_raw,
+        }
+
+        let sb_list_id = sidebar_list_id()
+        let ch_list_id = chat_list_id()
+
+        let r = ui.app.Runner.open<u64, Msg>()
+        defer r.close()
+
+        scope {
+            let scan_task = fork {
+                scanner_worker(scan_ch, ev_sink, wake_w_raw)
+            }
+            let tr_task = fork {
+                transcript_worker(tr_ch, ev_sink, scan_sink, wake_w_raw)
+            }
+            let search_task = fork {
+                search_worker(search_ch, ev_sink, wake_w_raw)
+            }
+            let action_task = fork {
+                action_worker(action_ch, ev_sink, wake_w_raw)
+            }
+
+            while r.next(mut state, shell, draw, |mut s, move msg, mut cmds| {
+                on(mut s, move msg, mut cmds, scan_sink, tr_sink, search_sink, action_sink, events_ch)
+            }) {
+                if r.find_slot(0u64) is .Some(slot_ix) {
+                    if move r.take_slot(slot_ix) is .Some(lw) {
+                        let dirty = false
+                        if !state.logos.uploaded {
+                            state.logos = upload_provider_logos(mut lw.sh)
+                            dirty = true
+                        }
+                        let has_laid = lw.session.scene.slab.laid.target.len() >= lw.session.scene.slab.v.decl.len()
+                        if has_laid {
+                            if lw.session.scene.slab.v.decl.find(sb_list_id) is .Some(node) {
+                                if state.sidebar_vlist.measured(
+                                    lw.session.scene.slab.v.decl,
+                                    lw.session.scene.slab.laid,
+                                    node,
+                                ) {
+                                    dirty = true
+                                }
+                            }
+                            if lw.session.scene.slab.v.decl.find(ch_list_id) is .Some(node) {
+                                if state.chat_vlist.measured(
+                                    lw.session.scene.slab.v.decl,
+                                    lw.session.scene.slab.laid,
+                                    node,
+                                ) {
+                                    dirty = true
+                                }
+                            }
+                        }
+                        if dirty {
+                            lw.session.invalidate()
+                        }
+                        r.restore_slot(slot_ix, move lw)
+                    }
+                }
+            }
+
+            // Signal clean shutdown to all 4 workers before joining.
+            scan_sink.close()
+            tr_sink.close()
+            search_sink.close()
+            action_sink.close()
+            events_ch.close()
+
+            let _ = std.tasks.Task.join_ok(move scan_task)
+            let _ = std.tasks.Task.join_ok(move tr_task)
+            let _ = std.tasks.Task.join_ok(move search_task)
+            let _ = std.tasks.Task.join_ok(move action_task)
+        }
+        0u8
+    }
+}

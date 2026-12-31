@@ -1,0 +1,13 @@
+Package {
+    name: "sessionfinder"
+    version: "0.1.0"
+    entry: "sessionfinder.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "svg", source: .Blood }
+    ]
+}

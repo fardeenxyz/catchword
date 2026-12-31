@@ -1,0 +1,358 @@
+namespace sessionfinder
+
+// Spans as text: code in <>, emphasis in {}, strong in {{}}, links in [].
+priv fn marked(src: str) -> str {
+    let rt = rich_parse(src)
+    let out = std.text.with_capacity(src.len() + 8u64)
+    for sp in rt.spans {
+        let (open, close) = match sp.face {
+            .Code => ("<", ">")
+            .Em => ("{", "}")
+            .Strong => ("{{", "}}")
+            _ => ("", "")
+        }
+        if sp.link { out.push("[") }
+        out.push(open)
+        out.push(rt.text[sp.start..sp.end])
+        out.push(close)
+        if sp.link { out.push("]") }
+    }
+    out
+}
+
+// Every scalar is 10 pt wide, so `max_w: 100` is ten characters.
+priv fn wrap_at(src: str, max_w: f32) -> (RichText, RichLaid) {
+    let rt = rich_parse(src)
+    let laid = rich_wrap(rt, max_w, { t, _face => char_count(std.text.from_utf8_lossy(t)).to_f32() * 10.0 })
+    (rt, laid)
+}
+
+// Laid-out lines joined with "|"; a gap between runs shows as the spaces it spans.
+priv fn wrapped(src: str, max_w: f32) -> str {
+    let (rt, laid) = wrap_at(src, max_w)
+    let out = std.text.with_capacity(src.len() + 8u64)
+    let y: f32 = 0.0
+    let x: f32 = 0.0
+    for r in laid.runs {
+        while y + 1.0 < r.y {
+            out.push("|")
+            y = if r.y - y < 30.0 { r.y } else { y + RICH_PITCH_PT }
+            x = 0.0
+        }
+        while x + 5.0 < r.x { out.push(" "); x += 10.0 }
+        out.push(rt.text[r.start..r.end])
+        x = r.x + r.w
+        assert x <= std.num.max<f32>(max_w, 10.0) + 0.1
+    }
+    out
+}
+
+test "inline code, links and emphasis" {
+    assert marked("run `foo` now") == "run <foo> now"
+    assert marked("`a`, `b`.") == "<a>, <b>."
+    assert marked("``a ` b``") == "<a ` b>"
+    assert marked("`` `x` ``") == "<`x`>"
+    assert marked("the *existing* handler") == "the {existing} handler"
+    assert marked("an _odd_ case.") == "an {odd} case."
+    assert marked("**Note** this") == "{{Note}} this"
+    assert marked("***both***") == "{{both}}"
+    assert marked("see [Web Locks](https://a.dev/b_(c)).") == "see [Web Locks]."
+    assert marked("[a](b.md \"title\") c") == "[a] c"
+    assert marked("[`foo.ts`](src/foo.ts:12)") == "[<foo.ts>]"
+    assert marked("![shot](a.png)") == "[shot]"
+    assert marked("*see `x*y` here*") == "{see }<x*y>{ here}"
+    assert marked("这是*重点*内容") == "这是{重点}内容"
+    assert marked("*a*\n*b*") == "{a}\n{b}"
+    assert marked("_id stays, _that one_ leans") == "_id stays, {that one} leans"
+}
+
+test "markers that are ordinary text stay literal" {
+    let literal = [
+        "snake_case_name and other_name"
+        "_private and __init__.py"
+        "2 * 3 * 4, 2*3*4"
+        "src/**/*.ts and *.js"
+        "*foo*.ts"
+        "an *unclosed marker"
+        "a ` lone backtick"
+        "```"
+        "``"
+        "* "
+        "int *p, *q;"
+        "handlers[name](event)"
+        "[1] and [x] and [name](event)"
+        "[](https://a.dev)"
+        "[open](https://a.dev"
+        "https://a.dev/a_b_c?d=*"
+        "\\*escaped\\*"
+        "a *b\nc* d"
+        "`open\nclose`"
+        ""
+    ]
+    for s in literal {
+        let rt = rich_parse(s)
+        assert rt.text == s
+        assert !rt.styled
+    }
+}
+
+test "only text with a possible marker is parsed" {
+    assert !rich_candidate("Plain words, 12 of them.\nSecond line")
+    assert rich_candidate("a `b`")
+    assert rich_candidate("see [a](b)")
+    assert rich_candidate("intro\n  1. one")
+    assert !rich_candidate("")
+}
+
+test "words wrap whole and spaces stay behind" {
+    assert wrapped("aaaa bbbb cccc", 100.0) == "aaaa bbbb|cccc"
+    assert wrapped("aaaa  bbbbb", 100.0) == "aaaa|bbbbb"
+    assert wrapped("one\n\ntwo", 100.0) == "one||two"
+    assert wrapped("", 100.0) == ""
+    assert wrapped("well-known fact", 60.0) == "well-|known|fact"
+}
+
+test "punctuation stays with its code span" {
+    assert wrapped("aaaa `bbbb`, c", 90.0) == "aaaa|bbbb, c"
+    assert wrapped("aaaa (`bbb`) c", 100.0) == "aaaa (bbb)|c"
+    assert wrapped("aaa `bb cc` d", 60.0) == "aaa bb|cc d"
+    assert wrapped("go `--no-pager`", 80.0) == "go|--no-pag|er"
+}
+
+test "long words split at separators, then between characters" {
+    assert wrapped("abcdefghijklmnopqrstuvwxyz", 100.0) == "abcdefghij|klmnopqrst|uvwxyz"
+    assert wrapped("in `src/components/chat/item.ts`", 200.0) == "in src/components/|chat/item.ts"
+    assert wrapped("in https://a.dev/one/two/three", 200.0) == "in https://a.dev/|one/two/three"
+    // Shorter than the split limit: moves to the next line whole.
+    assert wrapped("look in src/upload/queue.ts", 200.0) == "look in|src/upload/queue.ts"
+    // Too narrow for one character still ends.
+    assert wrapped("abc", 5.0) == "a|b|c"
+}
+
+test "CJK breaks between characters but not before closing marks" {
+    assert wrapped("一二三四五六七", 50.0) == "一二三四五|六七"
+    assert wrapped("一二三四五。六", 50.0) == "一二三四|五。六"
+    assert wrapped("一二三「四五」", 40.0) == "一二三|「四五」"
+}
+
+test "emoji clusters are never cut" {
+    let family = "👨‍👩‍👧"
+    let (rt, laid) = wrap_at("${family}${family}${family}", 60.0)
+    assert laid.runs.len() == 3u64
+    for r in laid.runs { assert rt.text[r.start..r.end] == family }
+}
+
+test "numbered lines hang and share one column" {
+    let (rt, laid) = wrap_at("Do this:\n1. aaaa bbbb\n10. cc\n    dd", 90.0)
+    assert rt.styled
+    // "10." is 30 pt plus the 6 pt gap.
+    let xs = [r.x for r in laid.runs]
+    assert xs == [0.0f32, 0.0f32, 36.0f32, 36.0f32, 0.0f32, 36.0f32, 36.0f32]
+    assert laid.runs[2u64].y == 22.0 + RICH_LIST_GAP_PT
+    assert laid.runs[3u64].y == 44.0 + RICH_LIST_GAP_PT
+    assert !rich_parse("2024. It was").styled
+    assert !rich_parse("3.5 GB").styled
+}
+
+test "runs of one span merge and the next starts where they end" {
+    let (rt, laid) = wrap_at("a b `c d` e", 400.0)
+    assert laid.runs.len() == 3u64
+    assert rt.text[laid.runs[0u64].start..laid.runs[0u64].end] == "a b"
+    assert laid.runs[1u64].x == 40.0
+    assert laid.runs[2u64].x == 80.0
+    assert laid.width == 90.0
+}
+
+// ---------------------------------------------------------------------------
+// Tool lines
+// ---------------------------------------------------------------------------
+
+priv fn entry(name: str, summary: str, detail: str) -> ToolEntry {
+    ToolEntry { name: name.clone(), summary: summary.clone(), detail: detail.clone(), time_label: "" }
+}
+
+test "call ids are never tool names" {
+    let ids = [
+        "toolu_017Cgt8athKDbDDmmfffZWZP"
+        "call_9f8Ab21c"
+        "call_00_x1"
+        "chatcmpl-tool-55aa"
+        "fc_68a1"
+        "7f3c2a10-41aa-4d0e-9b1e-2c6d0a514200"
+        "a81bc81bdead4e5d"
+    ]
+    for id in ids {
+        assert is_call_id(id)
+        assert tool_name(id) == ""
+        assert tool_name("${id} (result)") == ""
+    }
+    for name in ["Bash", "call_agent", "mcp__t3-code__preview_open", "mcp__claude_ai_Google_Calendar__create_event", "apply_patch", "WebSearch"] {
+        assert !is_call_id(name)
+        assert tool_name("${name} (result)") == name
+    }
+    assert tool_name("functions.bash:0") == "bash"
+    assert tool_name("Tool result") == ""
+}
+
+test "the tool line lists names once, with commas" {
+    let entries = [entry("Read", "", ""), entry("toolu_017Cgt8athKDbDDmmfffZWZP (result)", "", ""), entry("Edit", "", "")]
+    assert tool_names_line("Read · Bash · toolu_017Cgt8athKDbDDmmfffZWZP · Grep +2", entries) == "Read, Bash, Grep, Edit"
+    assert tool_names_line("toolu_017Cgt8athKDbDDmmfffZWZP", []) == ""
+    assert tool_call_count(3u64, entries) == 2u64
+    assert tool_call_count(14u64, entries) == 14u64
+    let many = [entry("t${i}", "", "") for i in 0u64..12u64]
+    assert tool_names_line("", many) == "t0, t1, t2, t3, t4, t5, t6, t7 and more"
+}
+
+test "tool details lose their generated header" {
+    let detail = "Type: Tool Use\n\nTool: Bash\n\nID: toolu_01A\n\nInput:\n{\n  \"command\": \"ls\"\n}"
+    assert detail[tool_body_start(detail)..] == "{\n  \"command\": \"ls\"\n}"
+    assert tool_id(detail) == "toolu_01A"
+    // One field, already in the row.
+    assert tool_body(entry("Bash", "\"command\": \"ls\"", detail)) == ""
+    assert tool_body(entry("Bash", "\"command\": \"ls...", detail)) != ""
+    assert tool_body(entry("Bash (result)", "x", "x\n")) == "x"
+    assert tool_body_start("plain output\nType: x") == 0u64
+    assert tool_body_start("Type: Tool Result") == 17u64
+    assert tool_summary("\"command\": \"rg \\\"a\\\" src\",") == "rg \"a\" src"
+    assert tool_summary("\"limit\": 20") == "20"
+    assert tool_summary("\"quoted\" text") == "\"quoted\" text"
+    assert tool_summary("Type: Tool Use Tool: toolu_01A") == ""
+}
+
+test "long output is clipped and counted" {
+    let ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"
+    assert clip_output(ten, 20u64, 16u64) == (ten.len(), 0u64)
+    let (cut, hidden) = clip_output(ten, 20u64, 4u64)
+    assert ten[0..cut] == "1\n2\n3\n4"
+    assert hidden == 6u64
+    // A line that wraps to two rows uses two.
+    assert clip_output("aaaaaaaaaaaaaaaaaaaaaaaaa\nb\nc", 20u64, 3u64) == (27u64, 1u64)
+    // One endless line is cut inside.
+    assert clip_output("aaaaaaaaaa", 2u64, 3u64) == (6u64, 0u64)
+}
+
+test "long code lines fold with an indent" {
+    assert (fold_code("short\nlines", 20u64) is .None)
+    assert (fold_code("  aaaa bbbb cccc dddd", 16u64) ?? "") == "  aaaa bbbb \n      cccc dddd"
+    assert (fold_code("aaaaaaaaaaaaaaaaaaaa\nb", 16u64) ?? "") == "aaaaaaaaaaaaaaaa\n    aaaa\nb"
+    assert code_language("ts title=\"a.ts\"") == "ts"
+    assert code_language("c++") == "c++"
+    assert code_language("12:40:src/a.ts") == ""
+}
+
+// ---------------------------------------------------------------------------
+// The pane, drawn headlessly
+// ---------------------------------------------------------------------------
+
+priv fn pane_state() -> AppState {
+    let s = AppState {}
+    s.sessions.push(AgentSession.new(AgentProvider.Claude, "a1", "Title", "/tmp/a.jsonl"))
+    let items = Vec.new<ChatItem>()
+    items.push(ChatItem.Turn {
+        id: "u", role: .User, label: "You", subtitle: .None, time_label: "9:30 PM"
+        blocks: [ChatBlock.Paragraph { text: "Look at `queue.ts`" }], est_height: 60.0
+    })
+    let id = "toolu_017Cgt8athKDbDDmmfffZWZP"
+    items.push(ChatItem.ToolGroup {
+        id: "g", count: 2u64, names_preview: "Bash · ${id}", est_height: 44.0
+        entries: [entry("Bash", "ls", "Type: Tool Use\n\nTool: Bash\n\nID: ${id}"), entry("${id} (result)", "", "Type: Tool Result\n\nTool: ${id}\n\nID: ${id}\n\nContent:\none\ntwo")]
+    })
+    items.push(ChatItem.Turn {
+        id: "a", role: .Assistant, label: "Claude Code", subtitle: .Some("claude-opus-5-6"), time_label: "9:31 PM"
+        blocks: [ChatBlock.Paragraph { text: "See [the docs](https://a.dev)." }], est_height: 60.0
+    })
+    s.transcript.items = move items
+    rebuild_chat_vlist(mut s)
+    s
+}
+
+priv fn pane_draw(s: AppState, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+        v.row("shell", ui.Box { w: .Fill, h: .Fill }, { mut v =>
+            v.spacer("side", .Fixed { pt: SIDEBAR_W_PT + 1.0 }, .Fill)
+            v.col("main", ui.Box { w: .Fill, h: .Fill }, { mut v => draw_chat_pane(s, mut v, 0u64) })
+        })
+    })
+}
+
+priv fn pane_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        Msg.ToggleToolGroup { id, .. } => {
+            if !s.expanded_tools.remove(id) { let _ = s.expanded_tools.insert(id) }
+        }
+        _ => {}
+    }
+    cmds
+}
+
+// Red channel of the ink that draws `want`, or 0 when nothing does.
+priv fn ink_of(w: ui.Scene<Msg>, sh: ui.Window, want: str) -> u8 {
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    for r in sh.core.fb.runs {
+        let from = r.byte_off.to_u64()
+        if std.bytes.eq(bytes[from..from + r.byte_len.to_u64()], want) { return r.rgba[0] }
+    }
+    0u8
+}
+
+test "hovering anywhere on the tool line lifts its ink" {
+    let app = pane_state()
+    let w = ui.Scene.open<Msg>(256, 1020.0, 680.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, pane_draw)
+    assert ink_of(w, sh, "1 tool call") == 0xA3u8
+    assert ink_of(w, sh, "Bash") == 0x8Au8
+    let line = chat_list_id().index(1u64).child("row").child("tools").child("line")
+    let .Some(node) = w.slab.v.decl.find(line) else { assert false; return }
+    let at = w.slab.shown.presented[node.to_u64()]
+    w.input_with(mut app, .Move { x: at.right() - 2.0, y: at.y + 2.0 }, pane_draw, pane_on)
+    let _ = w.step_with(app, mut sh, text, pane_draw)
+    assert ink_of(w, sh, "1 tool call") == 0xEDu8
+    assert ink_of(w, sh, "Bash") == 0xA3u8
+}
+
+test "the whole tool line toggles its group and shows no ids" {
+    let app = pane_state()
+    let w = ui.Scene.open<Msg>(256, 1020.0, 680.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, pane_draw)
+    assert w.slab.v.decl.find(chat_list_id()) is .Some(_)
+    let line = chat_list_id().index(1u64).child("row").child("tools").child("line")
+    let .Some(node) = w.slab.v.decl.find(line) else { assert false; return }
+    let at = w.slab.shown.presented[node.to_u64()]
+    // Far right of the names, on the column's edge.
+    w.input_with(mut app, .Down { x: at.right() - 2.0, y: at.y + 2.0 }, pane_draw, pane_on)
+    w.input_with(mut app, .Up { x: at.right() - 2.0, y: at.y + 2.0 }, pane_draw, pane_on)
+    assert app.expanded_tools.contains("g")
+    let _ = w.step_with(app, mut sh, text, pane_draw)
+    let shown = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert shown.contains("one\ntwo")
+    assert !shown.contains("toolu_")
+    assert !shown.contains("`") && !shown.contains("https://a.dev")
+    assert shown.contains("See the docs.")
+}
+
+test "the spinner waits out short loads" {
+    let app = pane_state()
+    let w = ui.Scene.open<Msg>(256, 1020.0, 680.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let start: u64 = 1_000_000_000
+    w.input_with(mut app, .Tick { now_ns: start }, pane_draw, pane_on)
+    let _ = w.step_with(app, mut sh, text, pane_draw)
+    app.transcript = TranscriptResult.empty(.None)
+    app.transcript_loading = true
+    w.invalidate()
+    let id = ui.key("root").child("shell").child("main").child("chat-wrap").child("chat-loading")
+    let seen_ms: u64 = 0
+    for i in 0u64..60u64 {
+        w.input_with(mut app, .Tick { now_ns: start + i * 8_333_333u64 }, pane_draw, pane_on)
+        let _ = w.step_with(app, mut sh, text, pane_draw)
+        let .Some(node) = w.slab.v.decl.find(id) else { assert false; return }
+        if seen_ms == 0u64 && w.slab.shown.alpha[node.to_u64()] > 0.0 { seen_ms = i * 25u64 / 3u64 }
+    }
+    assert seen_ms >= 100u64 && seen_ms <= 400u64
+}

@@ -1,0 +1,728 @@
+namespace sessionfinder
+
+// Zero-poll, event-driven 4-lane concurrent worker architecture:
+//   1. scanner_worker: persistent SQLite WAL writer, instant cached catalog
+//      startup, parallel incremental provider scan, and preemptible batched
+//      FTS5 indexing.
+//   2. transcript_worker: 32-entry in-memory LRU cache, latest-wins rapid
+//      scroll coalescing, immediate UI delivery, and async FTS upsert handoff.
+//   3. search_worker: persistent SQLite reader with native 90ms channel
+//      debounce (0% idle CPU).
+//   4. action_worker: dedicated lane for Ghostty launch, Finder reveal, and
+//      clipboard copies.
+
+priv const INDEX_BATCH_COUNT: u64 = 64u64
+priv const INDEX_BATCH_BYTES: u64 = 1_572_864u64
+priv const TRANSCRIPT_LRU_CAP: u64 = 32u64
+priv const SEARCH_DEBOUNCE_NS: u64 = 90_000_000u64
+priv const SEARCH_RESULT_LIMIT: u64 = 80u64
+
+pub enum ScanCmd {
+    Refresh { seq: u64 }
+    IndexDoc { doc: SearchDocument }
+}
+
+pub enum TranscriptCmd {
+    Load { seq: u64, session: AgentSession, tz_offset_s: i64 }
+}
+
+pub enum SearchCmd {
+    Query { seq: u64, query: str }
+}
+
+pub enum ActionCmd {
+    ResumeTab { command: str }
+    ResumeWindow { command: str }
+    RevealSource { path: str }
+    CopyText { text: str, label: str }
+}
+
+pub enum WorkerEvent {
+    CatalogLoaded {
+        sessions: Vec<AgentSession>
+        from_cache: bool
+        scan_seq: u64
+    }
+    ScanState { scanning: bool }
+    IndexProgress { done: u64, total: u64 }
+    TranscriptLoaded {
+        seq: u64
+        session_id: str
+        result: TranscriptResult
+    }
+    SearchResults {
+        seq: u64
+        hits: Vec<TranscriptSearchHit>
+    }
+    ActionDone {
+        ok: Option<str>
+        err: Option<str>
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking Unix socket pair UI wakeup helpers
+// ---------------------------------------------------------------------------
+
+pub fn wake_ui(w_raw: i32) needs { std.os.Libc } {
+    if w_raw < 0i32 { return }
+    let b: [u8; 1] = [1u8]
+    let _ = try std.os.Libc.write(w_raw, b[0..1])
+}
+
+pub fn drain_wake(r_raw: i32) needs { std.os.Libc } {
+    if r_raw < 0i32 { return }
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        match try std.os.Libc.read(r_raw, mut buf[0..64]) {
+            .Ok(n) => {
+                if n <= 0i64 { break }
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                break
+            }
+        }
+    }
+}
+
+priv fn emit_event(
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    wake_w: i32,
+    move ev: WorkerEvent,
+) needs { std.os.Libc } {
+    if ev_sink.send(move ev) is .Ok(()) {
+        wake_ui(wake_w)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent linear bsqlite.Database helpers
+// ---------------------------------------------------------------------------
+
+priv fn close_opt_db(move opt_db: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    match move opt_db {
+        .Some(db) => bsqlite.Database.close(move db),
+        .None => (),
+    }
+}
+
+priv fn db_put_back(
+    mut opt_db: Option<bsqlite.Database>,
+    move db: bsqlite.Database,
+) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut opt_db, .Some(move db))
+    close_opt_db(move old)
+}
+
+priv fn db_load_catalog(
+    mut opt_db: Option<bsqlite.Database>,
+) -> CatalogLoadResult needs { std.sys.Env, std.sys.Fs } {
+    match std.mem.replace(mut opt_db, .None) {
+        .Some(db) => {
+            let res = load_catalog_from_db(mut db)
+            db_put_back(mut opt_db, move db)
+            res
+        }
+        .None => {
+            let sessions = load_catalog_cache() ?? Vec.new<AgentSession>()
+            CatalogLoadResult {
+                sessions,
+                watermarks: Map.new<str, FileStamp>(),
+            }
+        }
+    }
+}
+
+priv fn db_save_catalog(
+    mut opt_db: Option<bsqlite.Database>,
+    sessions: [AgentSession],
+    watermarks: Map<str, FileStamp>,
+) needs { std.sys.Fs } {
+    match std.mem.replace(mut opt_db, .None) {
+        .Some(db) => {
+            save_catalog_to_db(mut db, sessions, watermarks)
+            db_put_back(mut opt_db, move db)
+        }
+        .None => (),
+    }
+}
+
+priv fn db_indexed_stamps(
+    mut opt_db: Option<bsqlite.Database>,
+) -> Option<Map<str, FileStamp>> needs { std.sys.Fs } {
+    match std.mem.replace(mut opt_db, .None) {
+        .Some(db) => {
+            let stamps = indexed_stamps_from_db(mut db)
+            db_put_back(mut opt_db, move db)
+            .Some(move stamps)
+        }
+        .None => .None,
+    }
+}
+
+priv fn db_upsert_docs(
+    mut opt_db: Option<bsqlite.Database>,
+    docs: [SearchDocument],
+) needs { std.sys.Fs } {
+    if docs.len() == 0u64 { return }
+    match std.mem.replace(mut opt_db, .None) {
+        .Some(db) => {
+            upsert_search_documents_with_db(mut db, docs)
+            db_put_back(mut opt_db, move db)
+        }
+        .None => (),
+    }
+}
+
+priv fn db_search_transcripts(
+    mut opt_db: Option<bsqlite.Database>,
+    query: str,
+    limit: u64,
+) -> Vec<TranscriptSearchHit> needs { std.sys.Env, std.sys.Fs } {
+    let taken = std.mem.replace(mut opt_db, .None)
+    let db = match move taken {
+        .Some(existing) => move existing,
+        .None => match open_search_reader() {
+            .Some(fresh) => move fresh,
+            .None => return Vec.new<TranscriptSearchHit>(),
+        },
+    }
+    let hits = search_transcripts_with_db(mut db, query, limit)
+    db_put_back(mut opt_db, move db)
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Lane 1: Scanner & FTS5 indexer worker
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum IndexYield {
+    Done
+    Closed
+    PendingRefresh { seq: u64 }
+}
+
+priv fn session_needs_index(s: AgentSession, stamps: Map<str, FileStamp>) -> bool {
+    match stamps.lookup(s.id) {
+        .None => true,
+        .Some(stamp) => {
+            // Preserve v1 migrated stamps (mtime_ns == -1) without re-indexing.
+            if stamp.mtime_ns == -1i64 {
+                false
+            } else {
+                stamp.mtime_ns != s.source_mtime_ns || stamp.size != s.source_size
+            }
+        }
+    }
+}
+
+priv fn index_stale_sessions(
+    mut opt_db: Option<bsqlite.Database>,
+    sessions: [AgentSession],
+    cmd_ch: std.sync.Channel<ScanCmd>,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    wake_w: i32,
+) -> IndexYield needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let stamps = match db_indexed_stamps(mut opt_db) {
+        .Some(s) => move s,
+        .None => return IndexYield.Done,
+    }
+
+    let missing = Vec.new<AgentSession>()
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        if session_needs_index(s, stamps) {
+            missing.push(s.clone())
+        }
+    }
+
+    let total = missing.len()
+    if total == 0u64 {
+        emit_event(ev_sink, wake_w, WorkerEvent.IndexProgress { done: 0u64, total: 0u64 })
+        return IndexYield.Done
+    }
+
+    emit_event(ev_sink, wake_w, WorkerEvent.IndexProgress { done: 0u64, total })
+
+    let batch = Vec.with_capacity<SearchDocument>(INDEX_BATCH_COUNT)
+    let batch_bytes: u64 = 0u64
+    let done: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < total {
+        // Yield immediately on Refresh or shutdown, and fold in any ad-hoc IndexDocs.
+        let yield_refresh: Option<u64> = .None
+        let channel_closed = false
+        loop {
+            match cmd_ch.try_recv() {
+                .Ok(ScanCmd.Refresh { seq }) => {
+                    yield_refresh = match yield_refresh {
+                        .Some(prev) if prev > seq => .Some(prev),
+                        _ => .Some(seq),
+                    }
+                }
+                .Ok(ScanCmd.IndexDoc { doc }) => {
+                    batch_bytes += doc.body.len()
+                    batch.push(move doc)
+                }
+                .Err(std.sync.TryRecvError.Empty) => break,
+                .Err(std.sync.TryRecvError.Closed) => {
+                    channel_closed = true
+                    break
+                }
+            }
+        }
+        if channel_closed {
+            return IndexYield.Closed
+        }
+        if yield_refresh is .Some(seq) {
+            if batch.len() > 0u64 {
+                db_upsert_docs(mut opt_db, batch.view_of())
+                batch.clear()
+                emit_event(ev_sink, wake_w, WorkerEvent.IndexProgress { done, total })
+            }
+            return IndexYield.PendingRefresh { seq }
+        }
+
+        let sess = missing[i]
+        let result = load_transcript(sess)
+        let doc = search_document_from_transcript(sess, result)
+        batch_bytes += doc.body.len()
+        batch.push(move doc)
+        i += 1u64
+        done = i
+
+        if batch.len() >= INDEX_BATCH_COUNT || batch_bytes >= INDEX_BATCH_BYTES {
+            db_upsert_docs(mut opt_db, batch.view_of())
+            batch.clear()
+            batch_bytes = 0u64
+            emit_event(ev_sink, wake_w, WorkerEvent.IndexProgress { done, total })
+        }
+    }
+
+    if batch.len() > 0u64 {
+        db_upsert_docs(mut opt_db, batch.view_of())
+        batch.clear()
+    }
+    emit_event(ev_sink, wake_w, WorkerEvent.IndexProgress { done, total })
+    IndexYield.Done
+}
+
+pub fn scanner_worker(
+    cmd_ch: std.sync.Channel<ScanCmd>,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    wake_w: i32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    let opt_db: Option<bsqlite.Database> = open_search_writer()
+    defer close_opt_db(move opt_db)
+
+    // Startup Phase 1 (<3ms): load cached catalog from SQLite and display immediately.
+    let loaded = db_load_catalog(mut opt_db)
+    let cached_sessions = loaded.sessions
+    let cached_watermarks = loaded.watermarks
+    emit_event(ev_sink, wake_w, WorkerEvent.CatalogLoaded {
+        sessions: cached_sessions.clone(),
+        from_cache: true,
+        scan_seq: 0u64,
+    })
+
+    // Startup Phase 2: parallel incremental scan across all 7 providers.
+    emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: true })
+    let had_empty_cache = cached_sessions.is_empty()
+    let startup_res = scan_sessions_incremental(cached_sessions.view_of(), cached_watermarks)
+    if startup_res.changed || had_empty_cache {
+        db_save_catalog(mut opt_db, startup_res.sessions.view_of(), startup_res.watermarks)
+        emit_event(ev_sink, wake_w, WorkerEvent.CatalogLoaded {
+            sessions: startup_res.sessions.clone(),
+            from_cache: false,
+            scan_seq: 1u64,
+        })
+    }
+    cached_sessions = move startup_res.sessions
+    cached_watermarks = move startup_res.watermarks
+    emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: false })
+
+    // Startup Phase 3: incremental background FTS5 indexing (yields on Refresh/Close).
+    let pending_refresh: Option<u64> = match index_stale_sessions(
+        mut opt_db,
+        cached_sessions.view_of(),
+        cmd_ch,
+        ev_sink,
+        wake_w,
+    ) {
+        IndexYield.Done => .None,
+        IndexYield.Closed => return,
+        IndexYield.PendingRefresh { seq } => .Some(seq),
+    }
+
+    // Main command loop: blocks on cmd_ch.recv() (0% idle CPU).
+    loop {
+        let next_cmd: ScanCmd = match pending_refresh {
+            .Some(seq) => {
+                pending_refresh = .None
+                ScanCmd.Refresh { seq }
+            }
+            .None => match try cmd_ch.recv() {
+                .Ok(c) => move c,
+                .Err(_) => break,
+            },
+        }
+
+        match move next_cmd {
+            ScanCmd.Refresh { seq } => {
+                let latest_seq = seq
+                let extra_docs = Vec.new<SearchDocument>()
+                let closed = false
+                loop {
+                    match cmd_ch.try_recv() {
+                        .Ok(ScanCmd.Refresh { seq: next_seq }) => {
+                            if next_seq > latest_seq { latest_seq = next_seq }
+                        }
+                        .Ok(ScanCmd.IndexDoc { doc }) => {
+                            extra_docs.push(move doc)
+                        }
+                        .Err(std.sync.TryRecvError.Empty) => break,
+                        .Err(std.sync.TryRecvError.Closed) => {
+                            closed = true
+                            break
+                        }
+                    }
+                }
+                if extra_docs.len() > 0u64 {
+                    db_upsert_docs(mut opt_db, extra_docs.view_of())
+                }
+                if closed { break }
+
+                emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: true })
+                let res = scan_sessions_incremental(cached_sessions.view_of(), cached_watermarks)
+                if res.changed || cached_sessions.is_empty() {
+                    db_save_catalog(mut opt_db, res.sessions.view_of(), res.watermarks)
+                }
+                emit_event(ev_sink, wake_w, WorkerEvent.CatalogLoaded {
+                    sessions: res.sessions.clone(),
+                    from_cache: false,
+                    scan_seq: latest_seq,
+                })
+                cached_sessions = move res.sessions
+                cached_watermarks = move res.watermarks
+                emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: false })
+
+                match index_stale_sessions(
+                    mut opt_db,
+                    cached_sessions.view_of(),
+                    cmd_ch,
+                    ev_sink,
+                    wake_w,
+                ) {
+                    IndexYield.Done => (),
+                    IndexYield.Closed => break,
+                    IndexYield.PendingRefresh { seq: next_seq } => {
+                        pending_refresh = .Some(next_seq)
+                    }
+                }
+            }
+            ScanCmd.IndexDoc { doc } => {
+                let batch = Vec.with_capacity<SearchDocument>(INDEX_BATCH_COUNT)
+                batch.push(move doc)
+                let closed = false
+                while batch.len() < INDEX_BATCH_COUNT {
+                    match cmd_ch.try_recv() {
+                        .Ok(ScanCmd.IndexDoc { doc: next_doc }) => {
+                            batch.push(move next_doc)
+                        }
+                        .Ok(ScanCmd.Refresh { seq }) => {
+                            pending_refresh = match pending_refresh {
+                                .Some(prev) if prev > seq => .Some(prev),
+                                _ => .Some(seq),
+                            }
+                        }
+                        .Err(std.sync.TryRecvError.Empty) => break,
+                        .Err(std.sync.TryRecvError.Closed) => {
+                            closed = true
+                            break
+                        }
+                    }
+                }
+                db_upsert_docs(mut opt_db, batch.view_of())
+                if closed { break }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lane 2: Transcript loader + 32-entry LRU cache
+// ---------------------------------------------------------------------------
+
+priv struct CachedTranscript {
+    key_id: str
+    mtime_ns: i64
+    size: u64
+    tz_offset_s: i64
+    result: TranscriptResult
+}
+
+priv fn lru_get(
+    mut cache: Vec<CachedTranscript>,
+    key_id: str,
+    mtime_ns: i64,
+    size: u64,
+    tz_offset_s: i64,
+) -> Option<TranscriptResult> {
+    let hit_ix: Option<u64> = .None
+    for i in 0..cache.len() {
+        let e = cache[i]
+        if e.key_id == key_id
+            && e.mtime_ns == mtime_ns
+            && e.size == size
+            && e.tz_offset_s == tz_offset_s
+        {
+            hit_ix = .Some(i)
+            break
+        }
+    }
+    match hit_ix {
+        .None => .None,
+        .Some(ix) => {
+            if ix > 0u64 {
+                match try cache.remove(ix) {
+                    .Ok(entry) => {
+                        let _ = try cache.insert(0u64, move entry)
+                    }
+                    .Err(_) => (),
+                }
+            }
+            if cache.len() > 0u64 {
+                .Some(cache[0u64].result.clone())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn lru_put(
+    mut cache: Vec<CachedTranscript>,
+    move key_id: str,
+    mtime_ns: i64,
+    size: u64,
+    tz_offset_s: i64,
+    move result: TranscriptResult,
+) {
+    let existing_ix: Option<u64> = .None
+    for i in 0..cache.len() {
+        if cache[i].key_id == key_id {
+            existing_ix = .Some(i)
+            break
+        }
+    }
+    if existing_ix is .Some(ix) {
+        let _ = try cache.remove(ix)
+    }
+    let _ = try cache.insert(0u64, CachedTranscript {
+        key_id,
+        mtime_ns,
+        size,
+        tz_offset_s,
+        result,
+    })
+    while cache.len() > TRANSCRIPT_LRU_CAP {
+        match try cache.pop() {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+}
+
+pub fn transcript_worker(
+    cmd_ch: std.sync.Channel<TranscriptCmd>,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    scan_sink: std.sync.Sink<ScanCmd>,
+    wake_w: i32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let cache = Vec.with_capacity<CachedTranscript>(TRANSCRIPT_LRU_CAP)
+
+    loop {
+        let first = match try cmd_ch.recv() {
+            .Ok(cmd) => move cmd,
+            .Err(_) => break,
+        }
+        let TranscriptCmd.Load { seq, session, tz_offset_s } = move first
+
+        // Latest-wins coalescing for rapid ↑/↓ selection changes.
+        let closed = false
+        loop {
+            match cmd_ch.try_recv() {
+                .Ok(TranscriptCmd.Load {
+                    seq: next_seq,
+                    session: next_session,
+                    tz_offset_s: next_tz,
+                }) => {
+                    seq = next_seq
+                    session = move next_session
+                    tz_offset_s = next_tz
+                }
+                .Err(std.sync.TryRecvError.Empty) => break,
+                .Err(std.sync.TryRecvError.Closed) => {
+                    closed = true
+                    break
+                }
+            }
+        }
+        if closed { break }
+
+        match lru_get(
+            mut cache,
+            session.id,
+            session.source_mtime_ns,
+            session.source_size,
+            tz_offset_s,
+        ) {
+            .Some(hit_result) => {
+                emit_event(ev_sink, wake_w, WorkerEvent.TranscriptLoaded {
+                    seq,
+                    session_id: session.id.clone(),
+                    result: move hit_result,
+                })
+            }
+            .None => {
+                let result = load_transcript_structured(session, tz_offset_s)
+                let has_messages = result.messages.len() > 0u64
+                lru_put(
+                    mut cache,
+                    session.id.clone(),
+                    session.source_mtime_ns,
+                    session.source_size,
+                    tz_offset_s,
+                    result.clone(),
+                )
+                // Deliver to UI immediately before any SQLite indexing work.
+                emit_event(ev_sink, wake_w, WorkerEvent.TranscriptLoaded {
+                    seq,
+                    session_id: session.id.clone(),
+                    result: move result,
+                })
+                if has_messages && cache.len() > 0u64 {
+                    let doc = search_document_from_transcript(session, cache[0u64].result)
+                    let _ = scan_sink.try_send(ScanCmd.IndexDoc { doc })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lane 3: Full-text search worker with native 90ms channel debounce
+// ---------------------------------------------------------------------------
+
+pub fn search_worker(
+    cmd_ch: std.sync.Channel<SearchCmd>,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    wake_w: i32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let opt_db: Option<bsqlite.Database> = .None
+    defer close_opt_db(move opt_db)
+
+    loop {
+        let first = match try cmd_ch.recv() {
+            .Ok(cmd) => move cmd,
+            .Err(_) => break,
+        }
+        let SearchCmd.Query { seq, query } = move first
+
+        if std.text.trim(query).is_empty() {
+            emit_event(ev_sink, wake_w, WorkerEvent.SearchResults {
+                seq,
+                hits: Vec.new<TranscriptSearchHit>(),
+            })
+            continue
+        }
+
+        // Native 90ms debounce: resets on each keystroke, short-circuits on clear/close.
+        let closed = false
+        let cleared = false
+        loop {
+            match cmd_ch.recv_timeout(SEARCH_DEBOUNCE_NS) {
+                .Ok(SearchCmd.Query { seq: next_seq, query: next_query }) => {
+                    seq = next_seq
+                    query = move next_query
+                    if std.text.trim(query).is_empty() {
+                        cleared = true
+                        break
+                    }
+                }
+                .Err(std.sync.RecvTimeoutError.Timeout) => break,
+                .Err(std.sync.RecvTimeoutError.Closed) => {
+                    closed = true
+                    break
+                }
+            }
+        }
+        if closed { break }
+        if cleared {
+            emit_event(ev_sink, wake_w, WorkerEvent.SearchResults {
+                seq,
+                hits: Vec.new<TranscriptSearchHit>(),
+            })
+            continue
+        }
+
+        let hits = db_search_transcripts(mut opt_db, query, SEARCH_RESULT_LIMIT)
+        emit_event(ev_sink, wake_w, WorkerEvent.SearchResults { seq, hits })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lane 4: Side-effecting action worker (Ghostty, Finder, clipboard)
+// ---------------------------------------------------------------------------
+
+pub fn action_worker(
+    cmd_ch: std.sync.Channel<ActionCmd>,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    wake_w: i32,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    loop {
+        let cmd = match try cmd_ch.recv() {
+            .Ok(c) => move c,
+            .Err(_) => break,
+        }
+        let ok: Option<str> = .None
+        let err: Option<str> = .None
+        match move cmd {
+            ActionCmd.ResumeTab { command } => {
+                match launch_in_ghostty(command, GhosttyPlacement.ExistingWindowNewTab) {
+                    .Ok(()) => (),
+                    .Err(e) => { err = .Some(e) }
+                }
+            }
+            ActionCmd.ResumeWindow { command } => {
+                match launch_in_ghostty(command, GhosttyPlacement.NewWindow) {
+                    .Ok(()) => (),
+                    .Err(e) => { err = .Some(e) }
+                }
+            }
+            ActionCmd.RevealSource { path } => {
+                match reveal_in_finder(path) {
+                    .Ok(()) => (),
+                    .Err(e) => { err = .Some(e) }
+                }
+            }
+            ActionCmd.CopyText { text, label } => {
+                match copy_to_clipboard(text) {
+                    .Ok(()) => {
+                        let msg = if label.is_empty() {
+                            "Copied to clipboard."
+                        } else {
+                            "Copied ${label}"
+                        }
+                        ok = .Some(msg)
+                    }
+                    .Err(e) => { err = .Some(e) }
+                }
+            }
+        }
+        emit_event(ev_sink, wake_w, WorkerEvent.ActionDone { ok, err })
+    }
+}
