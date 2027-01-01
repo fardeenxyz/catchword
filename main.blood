@@ -37,6 +37,7 @@ pub fn main() -> u8 {
         std.os.Libc,
         ui.WindowHost,
         std.tasks.PoolTasks,
+        Sqlite,
     } {
         let (wake_r, wake_w) = try {
             std.sys.Unix.pair_nonblocking()?

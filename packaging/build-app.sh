@@ -3,7 +3,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CPU=native blood build --release --opt 3 --lto thin -o catchword
+# Small rather than fast: drawing and reading stay far quicker than anyone can see.
+# --strip-blame leaves out the source lines a crash report would name.
+BLOOD_CPU=native blood build --release --opt z --lto full --strip-blame -o catchword
 
 app=dist/Catchword.app
 rm -rf "$app"

@@ -14,7 +14,7 @@ priv const SEARCH_MAX_TOKENS: u64 = 8u64
 priv const SEARCH_SNIPPET_BEFORE: u64 = 80u64
 priv const SEARCH_SNIPPET_AFTER: u64 = 180u64
 priv const SEARCH_DEFAULT_LIMIT: u64 = 80u64
-priv const SEARCH_BUSY_TIMEOUT_MS: i64 = 5000i64
+priv const SEARCH_BUSY_TIMEOUT_MS: i32 = 5000i32
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -63,134 +63,102 @@ pub struct CatalogLoadResult {
     pub watermarks: Map<str, FileStamp>
 }
 
-priv fn search_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn search_user_version(mut db: Database) -> i64 needs { Sqlite } fails { SqlError } {
     let rs = db.query("PRAGMA user_version")?
-    if rs.len() == 0u64 { return 0i64 }
-    match rs.cell(0u64, 0u64) {
-        .Some(v) => v.as_i64() ?? 0i64,
-        .None => 0i64,
-    }
+    rs.int(0u64, 0u64) ?? 0i64
 }
 
 // Guarded by PRAGMA user_version so already-migrated databases never run DDL
 // or dirty page 1 on open.
-priv fn search_ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn search_ensure_schema(mut db: Database) needs { Sqlite } fails { SqlError } {
     let version = search_user_version(mut db)?
     if version >= SEARCH_SCHEMA_VERSION {
         return
     }
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_search_documents (document_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, title TEXT NOT NULL, source_path TEXT NOT NULL, working_directory TEXT NOT NULL, last_updated REAL NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL)")?
-    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(title, body, content='session_search_documents', content_rowid='document_id', tokenize='unicode61 remove_diacritics 2')")?
-    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_ai AFTER INSERT ON session_search_documents BEGIN INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
-    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_ad AFTER DELETE ON session_search_documents BEGIN INSERT INTO session_search_fts(session_search_fts, rowid, title, body) VALUES('delete', old.document_id, old.title, old.body); END")?
-    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_au AFTER UPDATE ON session_search_documents BEGIN INSERT INTO session_search_fts(session_search_fts, rowid, title, body) VALUES('delete', old.document_id, old.title, old.body); INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS catalog_sessions (id TEXT PRIMARY KEY, provider TEXT NOT NULL, session_id TEXT NOT NULL, title TEXT NOT NULL, working_directory TEXT, source_path TEXT NOT NULL, last_updated_ns INTEGER, message_count INTEGER, model TEXT, detail TEXT, resume_command TEXT, resume_mode TEXT NOT NULL, source_mtime_ns INTEGER NOT NULL DEFAULT 0, source_size INTEGER NOT NULL DEFAULT 0)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_catalog_updated ON catalog_sessions(last_updated_ns DESC)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS provider_watermarks (key TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS session_index_stamps (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
+    db.exec("CREATE TABLE IF NOT EXISTS session_search_documents (document_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, title TEXT NOT NULL, source_path TEXT NOT NULL, working_directory TEXT NOT NULL, last_updated REAL NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL)")?
+    db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS session_search_fts USING fts5(title, body, content='session_search_documents', content_rowid='document_id', tokenize='unicode61 remove_diacritics 2')")?
+    db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_ai AFTER INSERT ON session_search_documents BEGIN INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
+    db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_ad AFTER DELETE ON session_search_documents BEGIN INSERT INTO session_search_fts(session_search_fts, rowid, title, body) VALUES('delete', old.document_id, old.title, old.body); END")?
+    db.exec("CREATE TRIGGER IF NOT EXISTS session_search_documents_au AFTER UPDATE ON session_search_documents BEGIN INSERT INTO session_search_fts(session_search_fts, rowid, title, body) VALUES('delete', old.document_id, old.title, old.body); INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
+    db.exec("CREATE TABLE IF NOT EXISTS catalog_sessions (id TEXT PRIMARY KEY, provider TEXT NOT NULL, session_id TEXT NOT NULL, title TEXT NOT NULL, working_directory TEXT, source_path TEXT NOT NULL, last_updated_ns INTEGER, message_count INTEGER, model TEXT, detail TEXT, resume_command TEXT, resume_mode TEXT NOT NULL, source_mtime_ns INTEGER NOT NULL DEFAULT 0, source_size INTEGER NOT NULL DEFAULT 0)")?
+    db.exec("CREATE INDEX IF NOT EXISTS idx_catalog_updated ON catalog_sessions(last_updated_ns DESC)")?
+    db.exec("CREATE TABLE IF NOT EXISTS provider_watermarks (key TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
+    db.exec("CREATE TABLE IF NOT EXISTS session_index_stamps (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
     // Preserve already-indexed v1 FTS5 documents so they are not needlessly re-indexed on upgrade.
-    let _ = db.exec("INSERT OR IGNORE INTO session_index_stamps(session_id, mtime_ns, size) SELECT session_id, -1, 0 FROM session_search_documents")?
+    db.exec("INSERT OR IGNORE INTO session_index_stamps(session_id, mtime_ns, size) SELECT session_id, -1, 0 FROM session_search_documents")?
     if version == 2i64 {
         // Version 2 indexed compressed Codex logs and current OpenCode sessions as empty.
         // The old text stays searchable until each session has been read again.
-        let _ = db.exec("DELETE FROM catalog_sessions")?
-        let _ = db.exec("DELETE FROM provider_watermarks")?
-        let _ = db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0")?
+        db.exec("DELETE FROM catalog_sessions")?
+        db.exec("DELETE FROM provider_watermarks")?
+        db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0")?
     }
     // Sessions that were read and have nothing in them, with the stamp they had then.
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS empty_sessions (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
+    db.exec("CREATE TABLE IF NOT EXISTS empty_sessions (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
     // Earlier versions did not keep track of those, so the ones without text are read again.
-    let _ = db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0 WHERE session_id IN (SELECT session_id FROM session_search_documents WHERE body = '')")?
+    db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0 WHERE session_id IN (SELECT session_id FROM session_search_documents WHERE body = '')")?
     if version >= 3i64 {
         // Until version 5, Claude chats were indexed with a second copy of most messages.
-        let _ = db.exec("DELETE FROM catalog_sessions WHERE provider = 'claude'")?
-        let _ = db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0 WHERE session_id LIKE 'claude|%'")?
+        db.exec("DELETE FROM catalog_sessions WHERE provider = 'claude'")?
+        db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0 WHERE session_id LIKE 'claude|%'")?
     }
-    let _ = db.exec("PRAGMA user_version = ${SEARCH_SCHEMA_VERSION}")?
+    db.exec("PRAGMA user_version = ${SEARCH_SCHEMA_VERSION}")?
 }
 
-priv fn open_search_writer_at(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+priv fn open_search_writer_at(path: str) -> Option<Database> needs { Sqlite } {
     try {
-        let db = bsqlite.Database.open_rw_trusted(path)?
-        errdefer bsqlite.Database.close(move db)
-        db.set_busy_timeout(std.time.millis(SEARCH_BUSY_TIMEOUT_MS))
-        let _ = db.exec("PRAGMA journal_mode = WAL;")?
-        let _ = db.exec("PRAGMA synchronous = NORMAL;")?
-        let _ = db.exec("PRAGMA cache_size = -16384;")?
+        let db = Database.open_rw(path)?
+        errdefer Database.close(move db)
+        db.wait_up_to(SEARCH_BUSY_TIMEOUT_MS)
+        db.exec("PRAGMA journal_mode = WAL;")?
+        db.exec("PRAGMA synchronous = NORMAL;")?
+        db.exec("PRAGMA cache_size = -16384;")?
         search_ensure_schema(mut db)?
-        Option<bsqlite.Database>.Some(move db)
+        Option<Database>.Some(move db)
     } catch {
         _ => .None
     }
 }
 
-priv fn open_search_reader_at(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
+priv fn open_search_reader_at(path: str) -> Option<Database> needs { std.sys.Fs, Sqlite } {
     try {
-        let db = bsqlite.Database.open(path)?
-        errdefer bsqlite.Database.close(move db)
-        db.set_busy_timeout(std.time.millis(SEARCH_BUSY_TIMEOUT_MS))
-        let _ = db.exec("PRAGMA cache_size = -16384;")?
-        Option<bsqlite.Database>.Some(move db)
+        let db = Database.open(path)?
+        errdefer Database.close(move db)
+        db.wait_up_to(SEARCH_BUSY_TIMEOUT_MS)
+        db.exec("PRAGMA cache_size = -16384;")?
+        Option<Database>.Some(move db)
     } catch {
         _ => .None
     }
 }
 
-pub fn open_search_writer() -> Option<bsqlite.Database> needs { std.sys.Env, std.sys.Fs } {
+pub fn open_search_writer() -> Option<Database> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     if !search_ensure_dir(app_support_dir()) { return .None }
     open_search_writer_at(search_db_path())
 }
 
-pub fn open_search_reader() -> Option<bsqlite.Database> needs { std.sys.Env, std.sys.Fs } {
+pub fn open_search_reader() -> Option<Database> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     open_search_reader_at(search_db_path())
 }
 
-priv fn search_finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    match bsqlite.Statement.finish(move st, mut db) {
-        .Closed => (),
-        .Failed(e) => fail e,
-        .WrongOwner(orphan) => {
-            match bsqlite.Statement.release_closed(move orphan) {
-                .None => (),
-                .Some(live) => bsqlite.internal.release_statement(move live),
-            }
-            fail bsqlite.Error.Usage
-        }
-    }
-}
-
-priv fn owned_opt_text(opt: Option<str>) -> bsqlite.OwnedVal {
+priv fn owned_opt_text(opt: Option<str>) -> SqlValue {
     match opt {
-        .Some(v) => bsqlite.OwnedVal.text(v),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(v) => SqlValue.text(v),
+        .None => SqlValue.Null,
     }
 }
 
-priv fn owned_opt_i64(opt: Option<i64>) -> bsqlite.OwnedVal {
+priv fn owned_opt_i64(opt: Option<i64>) -> SqlValue {
     match opt {
-        .Some(v) => bsqlite.OwnedVal.Int(v),
-        .None => bsqlite.OwnedVal.Null,
+        .Some(v) => SqlValue.Int(v),
+        .None => SqlValue.Null,
     }
 }
 
-priv fn owned_opt_ts_ns(opt: Option<std.time.Timestamp>) -> bsqlite.OwnedVal {
+priv fn owned_opt_ts_ns(opt: Option<std.time.Timestamp>) -> SqlValue {
     match opt {
-        .Some(ts) => bsqlite.OwnedVal.Int(ts.ns),
-        .None => bsqlite.OwnedVal.Null,
-    }
-}
-
-priv fn cell_str_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
-    match rs.cell(row, col) {
-        .Some(v) => v.as_str(),
-        .None => .None,
-    }
-}
-
-priv fn cell_i64_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
-    match rs.cell(row, col) {
-        .Some(v) => v.as_i64(),
-        .None => .None,
+        .Some(ts) => SqlValue.Int(ts.ns),
+        .None => SqlValue.Null,
     }
 }
 
@@ -198,7 +166,7 @@ priv fn cell_i64_opt(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
 // SQLite catalog & watermark persistence
 // ---------------------------------------------------------------------------
 
-priv fn load_catalog_rows_from_db(mut db: bsqlite.Database) -> CatalogLoadResult needs { std.sys.Fs } {
+priv fn load_catalog_rows_from_db(mut db: Database) -> CatalogLoadResult needs { Sqlite } {
     let sessions = Vec.new<AgentSession>()
     let watermarks = Map.new<str, FileStamp>()
     let _ = try {
@@ -208,33 +176,33 @@ priv fn load_catalog_rows_from_db(mut db: bsqlite.Database) -> CatalogLoadResult
             sessions = Vec.with_capacity<AgentSession>(rows)
         }
         for r in 0..rows {
-            let raw_provider = cell_str_opt(rs, r, 1u64) ?? ""
+            let raw_provider = rs.text(r, 1u64) ?? ""
             let provider = match AgentProvider.from_raw(raw_provider) {
                 .Some(p) => p,
                 .None => continue,
             }
-            let session_id = cell_str_opt(rs, r, 2u64) ?? ""
+            let session_id = rs.text(r, 2u64) ?? ""
             if session_id.is_empty() { continue }
-            let source_path = cell_str_opt(rs, r, 5u64) ?? ""
-            let stored_id = cell_str_opt(rs, r, 0u64) ?? ""
+            let source_path = rs.text(r, 5u64) ?? ""
+            let stored_id = rs.text(r, 0u64) ?? ""
             let id = if stored_id.is_empty() {
                 make_session_id(provider, session_id, source_path)
             } else {
                 stored_id
             }
-            let title = cell_str_opt(rs, r, 3u64) ?? ""
-            let working_directory = cell_str_opt(rs, r, 4u64)
-            let last_updated: Option<std.time.Timestamp> = match cell_i64_opt(rs, r, 6u64) {
+            let title = rs.text(r, 3u64) ?? ""
+            let working_directory = rs.text(r, 4u64)
+            let last_updated: Option<std.time.Timestamp> = match rs.int(r, 6u64) {
                 .Some(ns) => .Some(std.time.Timestamp { ns }),
                 .None => .None,
             }
-            let message_count = cell_i64_opt(rs, r, 7u64)
-            let model = cell_str_opt(rs, r, 8u64)
-            let detail = cell_str_opt(rs, r, 9u64)
-            let resume_command = cell_str_opt(rs, r, 10u64)
-            let resume_mode = ResumeMode.from_raw(cell_str_opt(rs, r, 11u64) ?? "direct")
-            let source_mtime_ns = cell_i64_opt(rs, r, 12u64) ?? 0i64
-            let raw_size = cell_i64_opt(rs, r, 13u64) ?? 0i64
+            let message_count = rs.int(r, 7u64)
+            let model = rs.text(r, 8u64)
+            let detail = rs.text(r, 9u64)
+            let resume_command = rs.text(r, 10u64)
+            let resume_mode = ResumeMode.from_raw(rs.text(r, 11u64) ?? "direct")
+            let source_mtime_ns = rs.int(r, 12u64) ?? 0i64
+            let raw_size = rs.int(r, 13u64) ?? 0i64
             let source_size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
             sessions.push(AgentSession {
                 id,
@@ -263,10 +231,10 @@ priv fn load_catalog_rows_from_db(mut db: bsqlite.Database) -> CatalogLoadResult
             watermarks = Map.with_capacity<str, FileStamp>(rows)
         }
         for r in 0..rows {
-            let key = cell_str_opt(wms, r, 0u64) ?? ""
+            let key = wms.text(r, 0u64) ?? ""
             if key.is_empty() { continue }
-            let mtime_ns = cell_i64_opt(wms, r, 1u64) ?? 0i64
-            let raw_size = cell_i64_opt(wms, r, 2u64) ?? 0i64
+            let mtime_ns = wms.int(r, 1u64) ?? 0i64
+            let raw_size = wms.int(r, 2u64) ?? 0i64
             let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
             watermarks.insert(key, FileStamp { mtime_ns, size })
         }
@@ -276,7 +244,7 @@ priv fn load_catalog_rows_from_db(mut db: bsqlite.Database) -> CatalogLoadResult
     CatalogLoadResult { sessions, watermarks }
 }
 
-pub fn load_catalog_from_db(mut db: bsqlite.Database) -> CatalogLoadResult needs { std.sys.Env, std.sys.Fs } {
+pub fn load_catalog_from_db(mut db: Database) -> CatalogLoadResult needs { std.sys.Env, std.sys.Fs, Sqlite } {
     let result = load_catalog_rows_from_db(mut db)
     if result.sessions.is_empty() {
         if load_catalog_cache_json() is .Some(legacy) {
@@ -286,60 +254,41 @@ pub fn load_catalog_from_db(mut db: bsqlite.Database) -> CatalogLoadResult needs
     result
 }
 
-priv fn save_catalog_tx(mut tx: bsqlite.Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = tx.exec("DELETE FROM catalog_sessions")?
-    if sessions.len() > 0u64 {
-        let st = tx.prepare("INSERT OR REPLACE INTO catalog_sessions(id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)")?
-        let run = try {
-            for i in 0..sessions.len() {
-                let s = sessions[i]
-                st.bind(1u32, bsqlite.OwnedVal.text(s.id))?
-                st.bind(2u32, bsqlite.OwnedVal.text(s.provider.raw_value()))?
-                st.bind(3u32, bsqlite.OwnedVal.text(s.session_id))?
-                st.bind(4u32, bsqlite.OwnedVal.text(s.title))?
-                st.bind(5u32, owned_opt_text(s.working_directory))?
-                st.bind(6u32, bsqlite.OwnedVal.text(s.source_path))?
-                st.bind(7u32, owned_opt_ts_ns(s.last_updated))?
-                st.bind(8u32, owned_opt_i64(s.message_count))?
-                st.bind(9u32, owned_opt_text(s.model))?
-                st.bind(10u32, owned_opt_text(s.detail))?
-                st.bind(11u32, owned_opt_text(s.resume_command))?
-                st.bind(12u32, bsqlite.OwnedVal.text(s.resume_mode.raw_value()))?
-                st.bind(13u32, bsqlite.OwnedVal.Int(s.source_mtime_ns))?
-                st.bind(14u32, bsqlite.OwnedVal.Int(s.source_size.to_i64()))?
-                let _ = st.step(mut tx)?
-                st.reset(mut tx)?
-            }
-        }
-        let fin = try search_finish_stmt(move st, mut tx)
-        if run is .Err(e) { fail e }
-        if fin is .Err(e) { fail e }
+priv fn save_catalog_rows(mut db: Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { Sqlite } fails { SqlError } {
+    let rows = Vec.with_capacity<Vec<SqlValue>>(sessions.len())
+    for s in sessions {
+        rows.push([
+            SqlValue.text(s.id),
+            SqlValue.text(s.provider.raw_value()),
+            SqlValue.text(s.session_id),
+            SqlValue.text(s.title),
+            owned_opt_text(s.working_directory),
+            SqlValue.text(s.source_path),
+            owned_opt_ts_ns(s.last_updated),
+            owned_opt_i64(s.message_count),
+            owned_opt_text(s.model),
+            owned_opt_text(s.detail),
+            owned_opt_text(s.resume_command),
+            SqlValue.text(s.resume_mode.raw_value()),
+            SqlValue.Int(s.source_mtime_ns),
+            SqlValue.Int(s.source_size.to_i64()),
+        ])
     }
-    let _ = tx.exec("DELETE FROM provider_watermarks")?
-    if !watermarks.is_empty() {
-        let keys = watermarks.keys_view()
-        let vals = watermarks.values_view()
-        let wm_st = tx.prepare("INSERT OR REPLACE INTO provider_watermarks(key, mtime_ns, size) VALUES(?1, ?2, ?3)")?
-        let run = try {
-            for i in 0..keys.len() {
-                wm_st.bind(1u32, bsqlite.OwnedVal.text(keys[i]))?
-                wm_st.bind(2u32, bsqlite.OwnedVal.Int(vals[i].mtime_ns))?
-                wm_st.bind(3u32, bsqlite.OwnedVal.Int(vals[i].size.to_i64()))?
-                let _ = wm_st.step(mut tx)?
-                wm_st.reset(mut tx)?
-            }
-        }
-        let fin = try search_finish_stmt(move wm_st, mut tx)
-        if run is .Err(e) { fail e }
-        if fin is .Err(e) { fail e }
+    db.exec("DELETE FROM catalog_sessions")?
+    db.exec_each("INSERT OR REPLACE INTO catalog_sessions(id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", rows.view_of())?
+
+    let marks = Vec.with_capacity<Vec<SqlValue>>(watermarks.len())
+    for (key, stamp) in watermarks.entries() {
+        marks.push([SqlValue.text(key), SqlValue.Int(stamp.mtime_ns), SqlValue.Int(stamp.size.to_i64())])
     }
+    db.exec("DELETE FROM provider_watermarks")?
+    db.exec_each("INSERT OR REPLACE INTO provider_watermarks(key, mtime_ns, size) VALUES(?1, ?2, ?3)", marks.view_of())?
 }
 
-pub fn save_catalog_to_db(mut db: bsqlite.Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { std.sys.Fs } {
+pub fn save_catalog_to_db(mut db: Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { Sqlite } {
     let _ = try {
-        let _ = db.transaction(|mut tx: bsqlite.Database| {
-            save_catalog_tx(mut tx, sessions, watermarks)?
-        })?
+        db.begin()?
+        db.finish(try save_catalog_rows(mut db, sessions, watermarks))?
     } catch {
         _ => ()
     }
@@ -349,20 +298,20 @@ pub fn save_catalog_to_db(mut db: bsqlite.Database, sessions: [AgentSession], wa
 // Legacy JSON catalog fallback & backwards-compatible wrappers
 // ---------------------------------------------------------------------------
 
-pub fn save_catalog_cache(sessions: Vec<AgentSession>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn save_catalog_cache(sessions: Vec<AgentSession>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Sqlite } {
     match open_search_writer() {
         .Some(db) => {
-            defer bsqlite.Database.close(move db)
+            defer Database.close(move db)
             save_catalog_to_db(mut db, sessions.view_of(), Map.new<str, FileStamp>())
         }
         .None => (),
     }
 }
 
-pub fn load_catalog_cache() -> Option<Vec<AgentSession>> needs { std.sys.Env, std.sys.Fs } {
+pub fn load_catalog_cache() -> Option<Vec<AgentSession>> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     match open_search_reader() {
         .Some(db) => {
-            defer bsqlite.Database.close(move db)
+            defer Database.close(move db)
             let loaded = load_catalog_from_db(mut db)
             if !loaded.sessions.is_empty() {
                 return .Some(loaded.sessions)
@@ -526,29 +475,15 @@ pub fn search_document_from_transcript(s: AgentSession, result: TranscriptResult
 // Empty sessions
 // ---------------------------------------------------------------------------
 
-priv fn note_empty_sessions_tx(mut tx: bsqlite.Database, docs: [SearchDocument]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for doc in docs {
-        let id: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(doc.session_id)]
-        let _ = tx.exec_params("DELETE FROM empty_sessions WHERE session_id = ?1", id.view_of())?
-        if !doc.nothing_said { continue }
-        let row: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(doc.session_id),
-            bsqlite.OwnedVal.Int(doc.source_mtime_ns),
-            bsqlite.OwnedVal.Int(doc.source_size.to_i64()),
-        ]
-        let _ = tx.exec_params("INSERT INTO empty_sessions(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)", row.view_of())?
-    }
-}
-
 // `sessions` without those known to be empty. One that changed since it was read stays,
 // because someone may have said something in it.
-pub fn without_empty_sessions(mut db: bsqlite.Database, sessions: [AgentSession]) -> Vec<AgentSession> needs { std.sys.Fs } {
+pub fn without_empty_sessions(mut db: Database, sessions: [AgentSession]) -> Vec<AgentSession> needs { Sqlite } {
     let empty = Map.new<str, FileStamp>()
     if (try db.query("SELECT session_id, mtime_ns, size FROM empty_sessions")) is .Ok(rows) {
         for r in 0u64..rows.len() {
-            let size = cell_i64_opt(rows, r, 2u64) ?? 0i64
-            empty.insert(cell_str_opt(rows, r, 0u64) ?? "", FileStamp {
-                mtime_ns: cell_i64_opt(rows, r, 1u64) ?? 0i64
+            let size = rows.int(r, 2u64) ?? 0i64
+            empty.insert(rows.text(r, 0u64) ?? "", FileStamp {
+                mtime_ns: rows.int(r, 1u64) ?? 0i64
                 size: if size > 0i64 { size.to_u64() } else { 0u64 }
             })
         }
@@ -566,11 +501,9 @@ pub fn without_empty_sessions(mut db: bsqlite.Database, sessions: [AgentSession]
 // FTS5 transcript index
 // ---------------------------------------------------------------------------
 
-// bsqlite's FTS5 implementation supports external-content tables with
-// unicode61 + triggers, but not snippet(), tokenchars, prefix= or UNINDEXED
-// columns. Snippets are therefore built in Blood from the matching body.
+// Snippets are built in Blood from the matching body.
 
-pub fn indexed_stamps_from_db(mut db: bsqlite.Database) -> Map<str, FileStamp> needs { std.sys.Fs } {
+pub fn indexed_stamps_from_db(mut db: Database) -> Map<str, FileStamp> needs { Sqlite } {
     let stamps = Map.new<str, FileStamp>()
     let _ = try {
         let rs = db.query("SELECT session_id, mtime_ns, size FROM session_index_stamps")?
@@ -579,10 +512,10 @@ pub fn indexed_stamps_from_db(mut db: bsqlite.Database) -> Map<str, FileStamp> n
             stamps = Map.with_capacity<str, FileStamp>(rows)
         }
         for r in 0..rows {
-            let sid = cell_str_opt(rs, r, 0u64) ?? ""
+            let sid = rs.text(r, 0u64) ?? ""
             if sid.is_empty() { continue }
-            let mtime_ns = cell_i64_opt(rs, r, 1u64) ?? 0i64
-            let raw_size = cell_i64_opt(rs, r, 2u64) ?? 0i64
+            let mtime_ns = rs.int(r, 1u64) ?? 0i64
+            let raw_size = rs.int(r, 2u64) ?? 0i64
             let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
             stamps.insert(sid, FileStamp { mtime_ns, size })
         }
@@ -597,7 +530,7 @@ pub fn indexed_stamps_from_db(mut db: bsqlite.Database) -> Map<str, FileStamp> n
                 stamps = Map.with_capacity<str, FileStamp>(rows)
             }
             for r in 0..rows {
-                let sid = cell_str_opt(rs, r, 0u64) ?? ""
+                let sid = rs.text(r, 0u64) ?? ""
                 if !sid.is_empty() {
                     stamps.insert(sid, FileStamp { mtime_ns: -1i64, size: 0u64 })
                 }
@@ -609,93 +542,76 @@ pub fn indexed_stamps_from_db(mut db: bsqlite.Database) -> Map<str, FileStamp> n
     stamps
 }
 
-priv fn search_upsert_rows_tx(mut tx: bsqlite.Database, docs: [SearchDocument]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let del_st = tx.prepare("DELETE FROM session_search_documents WHERE session_id = ?1")?
-    let ins_res = try tx.prepare("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
-    let ins_st = match move ins_res {
-        .Ok(s) => move s,
-        .Err(e) => {
-            let _ = try search_finish_stmt(move del_st, mut tx)
-            fail e
-        }
+priv fn upsert_rows(mut db: Database, docs: [SearchDocument]) needs { Sqlite } fails { SqlError } {
+    let ids = Vec.with_capacity<Vec<SqlValue>>(docs.len())
+    let rows = Vec.with_capacity<Vec<SqlValue>>(docs.len())
+    let stamps = Vec.with_capacity<Vec<SqlValue>>(docs.len())
+    let empty = Vec.new<Vec<SqlValue>>()
+    // A batch can hold a session twice; the later one counts. They are told apart here because
+    // replacing a row does not run the trigger that takes the old text out of the search index.
+    let latest = Map.new<str, u64>()
+    for i in 0u64..docs.len() { latest.insert(docs[i].session_id.clone(), i) }
+    for i in 0u64..docs.len() {
+        let doc = docs[i]
+        if latest.lookup(doc.session_id) != .Some(i) { continue }
+        let stamp: Vec<SqlValue> = [
+            SqlValue.text(doc.session_id),
+            SqlValue.Int(doc.source_mtime_ns),
+            SqlValue.Int(doc.source_size.to_i64()),
+        ]
+        ids.push([SqlValue.text(doc.session_id)])
+        rows.push([
+            SqlValue.text(doc.session_id),
+            SqlValue.text(doc.provider),
+            SqlValue.text(doc.title),
+            SqlValue.text(doc.source_path),
+            SqlValue.text(doc.working_directory),
+            SqlValue.Real(doc.last_updated),
+            SqlValue.Int(doc.message_count),
+            SqlValue.text(doc.body),
+        ])
+        if doc.nothing_said { empty.push(stamp.clone()) }
+        stamps.push(stamp)
     }
-    let stamp_res = try tx.prepare("INSERT OR REPLACE INTO session_index_stamps(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)")
-    let stamp_st = match move stamp_res {
-        .Ok(s) => move s,
-        .Err(e) => {
-            let _ = try search_finish_stmt(move ins_st, mut tx)
-            let _ = try search_finish_stmt(move del_st, mut tx)
-            fail e
-        }
-    }
-    let run = try {
-        for i in 0..docs.len() {
-            let doc = docs[i]
-            del_st.bind(1u32, bsqlite.OwnedVal.text(doc.session_id))?
-            let _ = del_st.step(mut tx)?
-            del_st.reset(mut tx)?
-
-            ins_st.bind(1u32, bsqlite.OwnedVal.text(doc.session_id))?
-            ins_st.bind(2u32, bsqlite.OwnedVal.text(doc.provider))?
-            ins_st.bind(3u32, bsqlite.OwnedVal.text(doc.title))?
-            ins_st.bind(4u32, bsqlite.OwnedVal.text(doc.source_path))?
-            ins_st.bind(5u32, bsqlite.OwnedVal.text(doc.working_directory))?
-            ins_st.bind(6u32, bsqlite.OwnedVal.Real(doc.last_updated))?
-            ins_st.bind(7u32, bsqlite.OwnedVal.Int(doc.message_count))?
-            ins_st.bind(8u32, bsqlite.OwnedVal.text(doc.body))?
-            let _ = ins_st.step(mut tx)?
-            ins_st.reset(mut tx)?
-
-            stamp_st.bind(1u32, bsqlite.OwnedVal.text(doc.session_id))?
-            stamp_st.bind(2u32, bsqlite.OwnedVal.Int(doc.source_mtime_ns))?
-            stamp_st.bind(3u32, bsqlite.OwnedVal.Int(doc.source_size.to_i64()))?
-            let _ = stamp_st.step(mut tx)?
-            stamp_st.reset(mut tx)?
-        }
-    }
-    let fin3 = try search_finish_stmt(move stamp_st, mut tx)
-    let fin2 = try search_finish_stmt(move ins_st, mut tx)
-    let fin1 = try search_finish_stmt(move del_st, mut tx)
-    if run is .Err(e) { fail e }
-    if fin3 is .Err(e) { fail e }
-    if fin2 is .Err(e) { fail e }
-    if fin1 is .Err(e) { fail e }
+    db.exec_each("DELETE FROM session_search_documents WHERE session_id = ?1", ids.view_of())?
+    db.exec_each("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", rows.view_of())?
+    db.exec_each("INSERT OR REPLACE INTO session_index_stamps(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)", stamps.view_of())?
+    db.exec_each("DELETE FROM empty_sessions WHERE session_id = ?1", ids.view_of())?
+    db.exec_each("INSERT OR REPLACE INTO empty_sessions(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)", empty.view_of())?
 }
 
-pub fn upsert_search_documents_with_db(mut db: bsqlite.Database, docs: [SearchDocument]) needs { std.sys.Fs } {
+pub fn upsert_search_documents_with_db(mut db: Database, docs: [SearchDocument]) needs { Sqlite } {
     if docs.len() == 0u64 { return }
     let _ = try {
-        let _ = db.transaction(|mut tx: bsqlite.Database| {
-            search_upsert_rows_tx(mut tx, docs)?
-            note_empty_sessions_tx(mut tx, docs)?
-        })?
+        db.begin()?
+        db.finish(try upsert_rows(mut db, docs))?
     } catch {
         _ => ()
     }
 }
 
-pub fn upsert_search_documents(move docs: Vec<SearchDocument>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn upsert_search_documents(move docs: Vec<SearchDocument>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Sqlite } {
     if docs.is_empty() { return }
     match open_search_writer() {
         .Some(db) => {
-            defer bsqlite.Database.close(move db)
+            defer Database.close(move db)
             upsert_search_documents_with_db(mut db, docs.view_of())
         }
         .None => (),
     }
 }
 
-pub fn index_search_document(move doc: SearchDocument) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn index_search_document(move doc: SearchDocument) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Sqlite } {
     let docs = Vec.new<SearchDocument>()
     docs.push(move doc)
     upsert_search_documents(move docs)
 }
 
-pub fn indexed_session_ids() -> std.Map<str, bool> needs { std.sys.Env, std.sys.Fs } {
+pub fn indexed_session_ids() -> std.Map<str, bool> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     let ids = std.Map.new<str, bool>()
     match open_search_reader() {
         .Some(db) => {
-            defer bsqlite.Database.close(move db)
+            defer Database.close(move db)
             let stamps = indexed_stamps_from_db(mut db)
             let keys = stamps.keys_view()
             if keys.len() > 0u64 {
@@ -710,7 +626,7 @@ pub fn indexed_session_ids() -> std.Map<str, bool> needs { std.sys.Env, std.sys.
     ids
 }
 
-pub fn search_transcripts_with_db(mut db: bsqlite.Database, query: str, limit: u64) -> Vec<TranscriptSearchHit> needs { std.sys.Fs } {
+pub fn search_transcripts_with_db(mut db: Database, query: str, limit: u64) -> Vec<TranscriptSearchHit> needs { Sqlite } {
     let tokens = search_query_tokens(query)
     if tokens.is_empty() { return Vec.new<TranscriptSearchHit>() }
     let fts_query = search_fts_query(tokens)
@@ -718,15 +634,15 @@ pub fn search_transcripts_with_db(mut db: bsqlite.Database, query: str, limit: u
     try {
         let rs = db.query_params(
             "SELECT d.session_id AS session_id, d.body AS body, d.document_id AS doc_id, bm25(session_search_fts) AS score FROM session_search_fts JOIN session_search_documents d ON d.document_id = session_search_fts.rowid WHERE session_search_fts MATCH ?1 ORDER BY score, doc_id LIMIT ?2",
-            [bsqlite.OwnedVal.text(fts_query), bsqlite.OwnedVal.Int(lim.to_i64())],
+            [SqlValue.text(fts_query), SqlValue.Int(lim.to_i64())],
         )?
         let rows = rs.len()
         let out = Vec.with_capacity<TranscriptSearchHit>(rows)
         let tok_view = tokens.view_of()
         for r in 0..rows {
-            let session_id = cell_str_opt(rs, r, 0u64) ?? ""
+            let session_id = rs.text(r, 0u64) ?? ""
             if !session_id.is_empty() {
-                let body = cell_str_opt(rs, r, 1u64) ?? ""
+                let body = rs.text(r, 1u64) ?? ""
                 let snippet = search_snippet(body, tok_view)
                 out.push(TranscriptSearchHit { session_id: session_id, snippet: snippet })
             }
@@ -737,10 +653,10 @@ pub fn search_transcripts_with_db(mut db: bsqlite.Database, query: str, limit: u
     }
 }
 
-pub fn search_transcripts(query: str) -> Vec<TranscriptSearchHit> needs { std.sys.Env, std.sys.Fs } {
+pub fn search_transcripts(query: str) -> Vec<TranscriptSearchHit> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     match open_search_reader() {
         .Some(db) => {
-            defer bsqlite.Database.close(move db)
+            defer Database.close(move db)
             search_transcripts_with_db(mut db, query, SEARCH_DEFAULT_LIMIT)
         }
         .None => Vec.new<TranscriptSearchHit>(),
@@ -934,13 +850,16 @@ test "search snippets center on matching token with O(1) UTF-8 stepping" {
 }
 
 test "sqlite catalog, watermarks, stamps, and FTS5 roundtrip" {
-    provide { std.sys.MemFs } {
-        let path = "/test_search.sqlite"
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = tmp.path()
+        let path = "${at}/test_search.sqlite"
         let db = match open_search_writer_at(path) {
             .Some(d) => move d,
             .None => { assert false; return }
         }
-        defer bsqlite.Database.close(move db)
+        defer Database.close(move db)
 
         // A new database is at the current version.
         assert (try search_user_version(mut db)) == .Ok(SEARCH_SCHEMA_VERSION)
@@ -1001,17 +920,20 @@ test "sqlite catalog, watermarks, stamps, and FTS5 roundtrip" {
 }
 
 test "sqlite reader open, schema v2 guard, and v1->v2 stamp migration" {
-    provide { std.sys.MemFs } {
-        let path = "/migrate_v1.sqlite"
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = tmp.path()
+        let path = "${at}/migrate_v1.sqlite"
         // Simulate an existing v1 database with one FTS5 document and no v2 tables.
         {
-            let v1 = bsqlite.Database.open_rw(path)?
-            defer bsqlite.Database.close(move v1)
-            let _ = v1.exec("CREATE TABLE session_search_documents (document_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, title TEXT NOT NULL, source_path TEXT NOT NULL, working_directory TEXT NOT NULL, last_updated REAL NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL)")?
-            let _ = v1.exec("CREATE VIRTUAL TABLE session_search_fts USING fts5(title, body, content='session_search_documents', content_rowid='document_id', tokenize='unicode61 remove_diacritics 2')")?
-            let _ = v1.exec("CREATE TRIGGER session_search_documents_ai AFTER INSERT ON session_search_documents BEGIN INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
-            let _ = v1.exec("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES('claude|legacy|/tmp/l.jsonl', 'claude', 'Legacy', '/tmp/l.jsonl', '/tmp', 0.0, 1, 'legacy transcript body')")?
-            let _ = v1.exec("PRAGMA user_version = 1")?
+            let v1 = Database.open_rw(path)?
+            defer Database.close(move v1)
+            v1.exec("CREATE TABLE session_search_documents (document_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, title TEXT NOT NULL, source_path TEXT NOT NULL, working_directory TEXT NOT NULL, last_updated REAL NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL)")?
+            v1.exec("CREATE VIRTUAL TABLE session_search_fts USING fts5(title, body, content='session_search_documents', content_rowid='document_id', tokenize='unicode61 remove_diacritics 2')")?
+            v1.exec("CREATE TRIGGER session_search_documents_ai AFTER INSERT ON session_search_documents BEGIN INSERT INTO session_search_fts(rowid, title, body) VALUES (new.document_id, new.title, new.body); END")?
+            v1.exec("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES('claude|legacy|/tmp/l.jsonl', 'claude', 'Legacy', '/tmp/l.jsonl', '/tmp', 0.0, 1, 'legacy transcript body')")?
+            v1.exec("PRAGMA user_version = 1")?
         }
         // Opening v2 writer upgrades cleanly and preserves existing v1 FTS5 docs in session_index_stamps.
         {
@@ -1019,7 +941,7 @@ test "sqlite reader open, schema v2 guard, and v1->v2 stamp migration" {
                 .Some(d) => move d,
                 .None => { assert false; return }
             }
-            defer bsqlite.Database.close(move w)
+            defer Database.close(move w)
             assert (try search_user_version(mut w)) == .Ok(SEARCH_SCHEMA_VERSION)
             let stamps = indexed_stamps_from_db(mut w)
             assert stamps.lookup("claude|legacy|/tmp/l.jsonl") == .Some(FileStamp { mtime_ns: -1i64, size: 0u64 })
@@ -1032,7 +954,7 @@ test "sqlite reader open, schema v2 guard, and v1->v2 stamp migration" {
                 .Some(d) => move d,
                 .None => { assert false; return }
             }
-            defer bsqlite.Database.close(move r)
+            defer Database.close(move r)
             let stamps = indexed_stamps_from_db(mut r)
             assert stamps.lookup("claude|legacy|/tmp/l.jsonl") == .Some(FileStamp { mtime_ns: -1i64, size: 0u64 })
             let hits = search_transcripts_with_db(mut r, "legacy", 10u64)
@@ -1042,28 +964,34 @@ test "sqlite reader open, schema v2 guard, and v1->v2 stamp migration" {
 }
 
 test "upgrading from version 2 reads every session again" {
-    provide { std.sys.MemFs } {
-        let path = "/v2.sqlite"
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = tmp.path()
+        let path = "${at}/v2.sqlite"
         {
             let .Some(db) = open_search_writer_at(path) else { assert false; return }
-            defer bsqlite.Database.close(move db)
+            defer Database.close(move db)
             let s = AgentSession.new(.Codex, "c", "Compressed", "/c.jsonl")
             s.source_mtime_ns = 7i64
             save_catalog_to_db(mut db, [s.clone()], Map.new<str, FileStamp>())
             upsert_search_documents_with_db(mut db, [search_document_from_transcript(s, TranscriptResult.empty(.None))])
-            let _ = db.exec("PRAGMA user_version = 2")?
+            db.exec("PRAGMA user_version = 2")?
         }
         let .Some(db) = open_search_writer_at(path) else { assert false; return }
-        defer bsqlite.Database.close(move db)
+        defer Database.close(move db)
         assert db.query("SELECT id FROM catalog_sessions")?.len() == 0u64
         assert indexed_stamps_from_db(mut db).lookup("codex|c|/c.jsonl") == .Some(FileStamp {})
     }
 }
 
 test "empty sessions are left out until something is said in them" {
-    provide { std.sys.MemFs } {
-        let .Some(db) = open_search_writer_at("/e.sqlite") else { assert false; return }
-        defer bsqlite.Database.close(move db)
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = tmp.path()
+        let .Some(db) = open_search_writer_at("${at}/e.sqlite") else { assert false; return }
+        defer Database.close(move db)
         let empty = AgentSession.new(.Factory, "e", "Opened and closed", "/e.jsonl")
         empty.source_mtime_ns = 5i64
         let unread = AgentSession.new(.Factory, "u", "In a new format", "/u.jsonl")
@@ -1086,5 +1014,22 @@ test "empty sessions are left out until something is said in them" {
         assert without_empty_sessions(mut db, sessions).len() == 2u64
         upsert_search_documents_with_db(mut db, [search_document_from_transcript(sessions[0u64], TranscriptResult.empty(.None))])
         assert db.query("SELECT session_id FROM empty_sessions")?.len() == 0u64
+    }
+}
+
+test "a session indexed twice in one batch is found once, by its later text" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let .Some(db) = open_search_writer_at("${tmp.path()}/t.sqlite") else { assert false; return }
+        defer Database.close(move db)
+        let first = search_document_from_transcript(AgentSession.new(.Claude, "s", "Title", "/s.jsonl"), TranscriptResult.empty(.None))
+        first.body = "earlier words"
+        let second = search_document_from_transcript(AgentSession.new(.Claude, "s", "Title", "/s.jsonl"), TranscriptResult.empty(.None))
+        second.body = "later words"
+        upsert_search_documents_with_db(mut db, [first, second])
+        assert search_transcripts_with_db(mut db, "earlier", 10u64).is_empty()
+        assert search_transcripts_with_db(mut db, "later", 10u64).len() == 1u64
+        db.exec("INSERT INTO session_search_fts(session_search_fts) VALUES('integrity-check')")?
     }
 }

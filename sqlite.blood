@@ -1,0 +1,338 @@
+namespace catchword
+
+// The SQLite that is part of macOS. Catchword's own index is in it, and OpenCode, Codex,
+// Grok and Cursor keep their chats in it.
+
+// C pointers are passed as plain numbers. Only this file calls these.
+shareable extern service Sqlite {
+    fn open(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close(db: u64) -> i32 = "sqlite3_close_v2"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn exec(db: u64, @ptr sql: [u8], callback: u64, context: u64, message: u64) -> i32 = "sqlite3_exec"
+    fn prepare(db: u64, @ptr sql: [u8], size: i32, mut statement: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn bind_null(statement: u64, at: i32) -> i32 = "sqlite3_bind_null"
+    fn bind_int(statement: u64, at: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_real(statement: u64, at: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_text(statement: u64, at: i32, @ptr value: [u8], size: i32, destroy: i64) -> i32 = "sqlite3_bind_text"
+    fn bind_blob(statement: u64, at: i32, @ptr value: [u8], size: i32, destroy: i64) -> i32 = "sqlite3_bind_blob"
+    fn step(statement: u64) -> i32 = "sqlite3_step"
+    fn reset(statement: u64) -> i32 = "sqlite3_reset"
+    fn finalize(statement: u64) -> i32 = "sqlite3_finalize"
+    fn column_count(statement: u64) -> i32 = "sqlite3_column_count"
+    fn column_type(statement: u64, at: i32) -> i32 = "sqlite3_column_type"
+    fn column_int(statement: u64, at: i32) -> i64 = "sqlite3_column_int64"
+    fn column_real(statement: u64, at: i32) -> f64 = "sqlite3_column_double"
+    fn column_blob(statement: u64, at: i32) -> u64 = "sqlite3_column_blob"
+    fn column_bytes(statement: u64, at: i32) -> i32 = "sqlite3_column_bytes"
+    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
+}
+
+priv const OK: i32 = 0i32
+priv const ROW: i32 = 100i32
+priv const DONE: i32 = 101i32
+priv const TOO_BIG: i32 = 18i32
+
+priv const READ_ONLY: i32 = 0x1i32
+priv const READ_WRITE_CREATE: i32 = 0x6i32
+priv const PATH_IS_URI: i32 = 0x40i32
+// A connection is only ever used by one thread at a time.
+priv const NO_MUTEX: i32 = 0x8000i32
+// SQLite copies a bound value before the call returns.
+priv const COPY_VALUE: i64 = -1i64
+
+// SQLite's result code: https://sqlite.org/rescode.html
+@derive(Copy, Eq, Show)
+pub struct SqlError { pub code: i32 }
+
+pub enum SqlValue { Null, Int(i64), Real(f64), Text(Vec<u8>), Blob(Vec<u8>) }
+
+pub fn SqlValue.text(s: str) -> SqlValue { .Text(std.bytes.of_str(s)) }
+
+// The rows of a query, copied out of the database.
+pub struct Rows { rows: Vec<Vec<SqlValue>> }
+
+pub fn Rows.len(r: Rows) -> u64 { r.rows.len() }
+
+// Reads are None when the value is missing, NULL or of another kind.
+pub fn Rows.bytes(r: Rows, row: u64, column: u64) -> Option<[u8]> {
+    if row >= r.rows.len() || column >= r.rows[row].len() { return .None }
+    match r.rows[row][column] {
+        .Text(b) | .Blob(b) => .Some(b.view_of())
+        _ => .None
+    }
+}
+
+pub fn Rows.text(r: Rows, row: u64, column: u64) -> Option<str> {
+    if row >= r.rows.len() || column >= r.rows[row].len() { return .None }
+    match r.rows[row][column] {
+        .Text(b) => .Some(std.text.from_utf8_lossy(b.view_of()))
+        _ => .None
+    }
+}
+
+pub fn Rows.int(r: Rows, row: u64, column: u64) -> Option<i64> {
+    if row >= r.rows.len() || column >= r.rows[row].len() { return .None }
+    match r.rows[row][column] {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+// A whole number counts too: SQLite keeps 5.0 as 5 when it can.
+pub fn Rows.real(r: Rows, row: u64, column: u64) -> Option<f64> {
+    if row >= r.rows.len() || column >= r.rows[row].len() { return .None }
+    match r.rows[row][column] {
+        .Real(x) => .Some(x)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+pub linear struct Database { priv handle: u64 }
+
+// ---------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------
+
+priv fn c_string(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0u8)
+    out
+}
+
+priv fn connect(path: str, flags: i32) -> Database needs { Sqlite } fails { SqlError } {
+    let handle: u64 = 0u64
+    let code = Sqlite.open(c_string(path).view_of(), mut handle, flags | NO_MUTEX, 0u64)
+    if code != OK {
+        // SQLite makes a connection even when it can't open the file.
+        let _ = Sqlite.close(handle)
+        fail SqlError { code }
+    }
+    Database { handle }
+}
+
+// Reading a database in WAL mode normally leaves a -wal and a -shm file beside it, even when
+// no one else has it open. With nothing in the log, everything is in the file itself, and it
+// can be read without them.
+priv fn is_settled(path: str) -> bool needs { std.sys.Fs } {
+    if scan_stat("${path}-wal") is .Some(wal) && wal.size > 0u64 { return false }
+    let .Some(head) = read_file_head(path, 20u64) else { return false }
+    head.bytes.len() == 20u64 && head.bytes[18u64] == 2u8
+}
+
+// Opens another tool's database, or our own, for reading. Nothing is written beside it.
+pub fn Database.open(path: str) -> Database needs { std.sys.Fs, Sqlite } fails { SqlError } {
+    if !is_settled(path) { return connect(path, READ_ONLY)? }
+    let name = path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+    connect("file:${name}?immutable=1", READ_ONLY | PATH_IS_URI)?
+}
+
+pub fn Database.open_rw(path: str) -> Database needs { Sqlite } fails { SqlError } {
+    connect(path, READ_WRITE_CREATE)?
+}
+
+pub fn Database.close(move db: Database) needs { Sqlite } {
+    let Database { handle } = move db
+    let _ = Sqlite.close(handle)
+}
+
+// How long a call waits for another connection to finish.
+pub fn Database.wait_up_to(mut db: Database, ms: i32) needs { Sqlite } {
+    let _ = Sqlite.busy_timeout(db.handle, ms)
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+priv fn check(code: i32) fails { SqlError } {
+    if code != OK && code != ROW && code != DONE { fail SqlError { code } }
+}
+
+priv fn prepare(db: Database, sql: str) -> u64 needs { Sqlite } fails { SqlError } {
+    let statement: u64 = 0u64
+    check(Sqlite.prepare(db.handle, c_string(sql).view_of(), -1i32, mut statement, 0u64))?
+    statement
+}
+
+priv fn bind(statement: u64, values: [SqlValue]) needs { Sqlite } fails { SqlError } {
+    for i in 0u64..values.len() {
+        let at = (i + 1u64).to_i32()
+        let code = match values[i] {
+            .Null => Sqlite.bind_null(statement, at)
+            .Int(n) => Sqlite.bind_int(statement, at, n)
+            .Real(x) => Sqlite.bind_real(statement, at, x)
+            .Text(b) => bind_bytes(statement, at, b.view_of(), true)
+            .Blob(b) => bind_bytes(statement, at, b.view_of(), false)
+        }
+        check(code)?
+    }
+}
+
+priv fn bind_bytes(statement: u64, at: i32, bytes: [u8], text: bool) -> i32 needs { Sqlite } {
+    if bytes.len() > std.i32.MAX.to_u64() { return TOO_BIG }
+    let size = bytes.len().to_i32()
+    // An empty slice may have no address, which SQLite would take for NULL.
+    let none: [u8; 1] = [0u8]
+    if size == 0i32 {
+        if text { Sqlite.bind_text(statement, at, none, 0i32, COPY_VALUE) } else { Sqlite.bind_blob(statement, at, none, 0i32, COPY_VALUE) }
+    } else if text {
+        Sqlite.bind_text(statement, at, bytes, size, COPY_VALUE)
+    } else {
+        Sqlite.bind_blob(statement, at, bytes, size, COPY_VALUE)
+    }
+}
+
+priv fn column(statement: u64, at: i32) -> SqlValue needs { Sqlite } {
+    match Sqlite.column_type(statement, at) {
+        1i32 => .Int(Sqlite.column_int(statement, at))
+        2i32 => .Real(Sqlite.column_real(statement, at))
+        3i32 => .Text(column_bytes(statement, at))
+        4i32 => .Blob(column_bytes(statement, at))
+        _ => .Null
+    }
+}
+
+priv fn column_bytes(statement: u64, at: i32) -> Vec<u8> needs { Sqlite } {
+    // In this order: asking for the value can change its size.
+    let from = Sqlite.column_blob(statement, at)
+    let size = Sqlite.column_bytes(statement, at).to_u64()
+    if from == 0u64 || size == 0u64 { return Vec.new<u8>() }
+    let out = std.bytes.Bytes.zeroed(size)
+    let _ = Sqlite.copy_out(mut out.slice_mut(0u64, size), from, size)
+    out.into_vec()
+}
+
+priv fn read_rows(statement: u64) -> Rows needs { Sqlite } fails { SqlError } {
+    let out = Rows { rows: Vec.new<Vec<SqlValue>>() }
+    loop {
+        let code = Sqlite.step(statement)
+        check(code)?
+        if code != ROW { return out }
+        out.rows.push([column(statement, c) for c in 0i32..Sqlite.column_count(statement)])
+    }
+}
+
+pub fn Database.query_params(mut db: Database, sql: str, params: [SqlValue]) -> Rows needs { Sqlite } fails { SqlError } {
+    let statement = prepare(db, sql)?
+    defer { let _ = Sqlite.finalize(statement) }
+    bind(statement, params)?
+    read_rows(statement)?
+}
+
+pub fn Database.query(mut db: Database, sql: str) -> Rows needs { Sqlite } fails { SqlError } {
+    db.query_params(sql, [])?
+}
+
+// Runs one or more statements that take no values and give no rows.
+pub fn Database.exec(mut db: Database, sql: str) needs { Sqlite } fails { SqlError } {
+    check(Sqlite.exec(db.handle, c_string(sql).view_of(), 0u64, 0u64, 0u64))?
+}
+
+// Runs one statement once for each row of values.
+pub fn Database.exec_each(mut db: Database, sql: str, rows: [Vec<SqlValue>]) needs { Sqlite } fails { SqlError } {
+    if rows.is_empty() { return }
+    let statement = prepare(db, sql)?
+    defer { let _ = Sqlite.finalize(statement) }
+    for row in rows {
+        bind(statement, row.view_of())?
+        check(Sqlite.step(statement))?
+        check(Sqlite.reset(statement))?
+    }
+}
+
+// Ends the transaction that `begin` started: keeps its changes, or drops them when `result`
+// is a failure.
+pub fn Database.begin(mut db: Database) needs { Sqlite } fails { SqlError } { db.exec("BEGIN IMMEDIATE")? }
+
+pub fn Database.finish(mut db: Database, result: Result<(), SqlError>) needs { Sqlite } fails { SqlError } {
+    if result is .Err(e) {
+        let _ = try db.exec("ROLLBACK")
+        fail e
+    }
+    if (try db.exec("COMMIT")) is .Err(e) {
+        let _ = try db.exec("ROLLBACK")
+        fail e
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "values come back as they went in" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_rw("${tmp.path()}/v.sqlite")?
+        defer Database.close(move db)
+        db.exec("CREATE TABLE t (a, b); CREATE TABLE u (a)")?
+        let rows: Vec<Vec<SqlValue>> = [
+            [.Int(-5i64), SqlValue.text("naïve — ok")],
+            [.Real(2.5), .Blob([0u8, 1u8, 0u8])],
+            [.Null, SqlValue.text("")],
+        ]
+        db.exec_each("INSERT INTO t VALUES (?1, ?2)", rows.view_of())?
+        let back = db.query("SELECT a, b FROM t ORDER BY rowid")?
+        assert back.len() == 3u64
+        assert back.int(0u64, 0u64) == .Some(-5i64) && back.text(0u64, 1u64) == .Some("naïve — ok")
+        assert back.real(1u64, 0u64) == .Some(2.5)
+        assert back.bytes(1u64, 1u64) is .Some(b) && b.len() == 3u64 && b[1u64] == 1u8
+        assert back.int(2u64, 0u64) is .None && back.text(2u64, 1u64) == .Some("")
+        assert back.text(0u64, 9u64) is .None && back.text(9u64, 0u64) is .None
+        assert db.query_params("SELECT b FROM t WHERE a = ?1", [.Int(-5i64)])?.len() == 1u64
+        assert (try db.query("SELECT nothing FROM t")) is .Err(_)
+    }
+}
+
+test "a batch that fails leaves nothing behind" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_rw("${tmp.path()}/b.sqlite")?
+        defer Database.close(move db)
+        db.exec("CREATE TABLE t (a UNIQUE)")?
+        let twice: Vec<Vec<SqlValue>> = [[.Int(1i64)], [.Int(1i64)]]
+        db.begin()?
+        assert (try db.finish(try db.exec_each("INSERT INTO t VALUES (?1)", twice.view_of()))) is .Err(_)
+        assert db.query("SELECT a FROM t")?.len() == 0u64
+        db.begin()?
+        db.finish(try db.exec_each("INSERT INTO t VALUES (?1)", twice[..1u64]))?
+        assert db.query("SELECT a FROM t")?.len() == 1u64
+    }
+}
+
+test "reading another tool's database leaves no files beside it" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/50% done? #1"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/store.db"
+        {
+            let writer = Database.open_rw(path)?
+            defer Database.close(move writer)
+            writer.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (a); INSERT INTO t VALUES (1)")?
+            // Still open, with the row only in the log.
+            let live = Database.open(path)?
+            defer Database.close(move live)
+            assert live.query("SELECT a FROM t")?.len() == 1u64
+            writer.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        }
+        // Apple's SQLite keeps these after closing. Most tools have their own, which doesn't.
+        for end in ["-wal", "-shm"] { std.sys.Fs.remove("${path}${end}")? }
+        assert std.sys.Fs.list(dir)?.len() == 1u64
+        let settled = Database.open(path)?
+        defer Database.close(move settled)
+        assert settled.query("SELECT a FROM t")?.len() == 1u64
+        assert (try settled.exec("INSERT INTO t VALUES (2)")) is .Err(_)
+        assert std.sys.Fs.list(dir)?.len() == 1u64
+        match move (try Database.open("${dir}/missing.db")) {
+            .Ok(db) => {
+                Database.close(move db)
+                assert false
+            }
+            .Err(_) => {}
+        }
+    }
+}

@@ -49,7 +49,7 @@ struct ProviderScanOutcome {
 pub fn scan_sessions_incremental(
     cached_sessions: [AgentSession],
     cached_watermarks: Map<str, FileStamp>,
-) -> IncrementalScanResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) -> IncrementalScanResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Sqlite } {
     let home = home_directory()
     let execs = resolve_all_executables()
 
@@ -144,12 +144,12 @@ pub fn scan_sessions_incremental(
     }
 }
 
-pub fn scan_sessions() -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn scan_sessions() -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Sqlite } {
     let empty_cached = Vec.new<AgentSession>()
     scan_sessions_incremental(empty_cached.view_of(), Map.new<str, FileStamp>()).sessions
 }
 
-pub fn scan_provider(provider: AgentProvider) -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs } {
+pub fn scan_provider(provider: AgentProvider) -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     let home = home_directory()
     let execs = resolve_all_executables()
     let empty = Vec.new<AgentSession>()
@@ -566,26 +566,17 @@ fn scan_recent_files(
     candidates
 }
 
-fn scan_cell_text(row_set: bsqlite.RowSet, row: u64, column: u64) -> str {
-    match row_set.cell(row, column) {
-        .Some(cell) => {
-            if cell.as_str() is .Some(text) { return text }
-            if cell.as_i64() is .Some(number) {
-                let out = ""
-                std.text.push_i64(mut out, number)
-                return out
-            }
-            if cell.as_f64() is .Some(number) { return std.text.show(number) }
-            ""
-        }
-        .None => "",
-    }
+fn scan_cell_text(rows: Rows, row: u64, column: u64) -> str {
+    if rows.text(row, column) is .Some(text) { return text }
+    if rows.int(row, column) is .Some(number) { return std.text.show(number) }
+    if rows.real(row, column) is .Some(number) { return std.text.show(number) }
+    ""
 }
 
-fn scan_query_sqlite(path: str, sql: str, columns: u64) -> Vec<Vec<str>> needs { std.sys.Fs } {
+fn scan_query_sqlite(path: str, sql: str, columns: u64) -> Vec<Vec<str>> needs { std.sys.Fs, Sqlite } {
     let rows = Vec.new<Vec<str>>()
-    let db = try { bsqlite.Database.open(path)? } catch { _ => return rows }
-    defer bsqlite.Database.close(move db)
+    let db = try { Database.open(path)? } catch { _ => return rows }
+    defer Database.close(move db)
     let row_set = try { db.query(sql)? } catch { _ => return rows }
     let row_count = row_set.len()
     for r in 0..row_count {
@@ -1177,7 +1168,7 @@ priv fn scan_one_line_sql(column: str) -> str {
 // Columns: id, title, folder, updated, model, agent, last change, first message of an unnamed
 // session. Current versions keep sessions in `session_v2`; `session` still has a few that
 // were never copied over, and is all there is in older versions.
-fn scan_opencode_rows(database: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+fn scan_opencode_rows(database: str) -> Vec<Vec<str>> needs { std.sys.Fs, Sqlite } {
     let title = scan_one_line_sql("s.title")
     let folder = scan_one_line_sql("coalesce(nullif(s.directory, ''), project.worktree)")
     let shared = "${title}, ${folder}, s.time_updated, coalesce(s.model, ''), coalesce(s.agent, '')"
@@ -1206,7 +1197,7 @@ fn scan_opencode_incremental(
     executable: str,
     cached: Vec<AgentSession>,
     cached_db_watermark: Option<FileStamp>,
-) -> ProviderScanOutcome needs { std.sys.Fs } {
+) -> ProviderScanOutcome needs { std.sys.Fs, Sqlite } {
     let sessions = Vec.with_capacity<AgentSession>(cached.len())
     let database = path_join(home, ".local/share/opencode/opencode.db")
 
@@ -1377,7 +1368,7 @@ fn scan_codex_incremental(
     executable: str,
     cached: Vec<AgentSession>,
     cached_db_watermark: Option<FileStamp>,
-) -> ProviderScanOutcome needs { std.sys.Fs } {
+) -> ProviderScanOutcome needs { std.sys.Fs, Sqlite } {
     let cached_count = cached.len()
     let cached_by_path = build_cache_index(cached.view_of())
     let database = path_join(home, ".codex/state_5.sqlite")
@@ -1633,7 +1624,7 @@ fn scan_grok_incremental(
     home: str,
     executable: str,
     cached: Vec<AgentSession>,
-) -> ProviderScanOutcome needs { std.sys.Fs } {
+) -> ProviderScanOutcome needs { std.sys.Fs, Sqlite } {
     let sessions = Vec.with_capacity<AgentSession>(cached.len())
     let cached_by_path = build_cache_index(cached.view_of())
     let any_changed = false

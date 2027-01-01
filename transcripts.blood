@@ -39,7 +39,7 @@ priv fn loaded_missing() -> LoadedTranscript {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-pub fn load_transcript(session: AgentSession) -> TranscriptResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn load_transcript(session: AgentSession) -> TranscriptResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Sqlite } {
     let loaded = match session.provider {
         AgentProvider.Claude => tr_load_jsonl(session.source_path, AgentProvider.Claude),
         AgentProvider.Factory => tr_load_jsonl(session.source_path, AgentProvider.Factory),
@@ -80,7 +80,7 @@ pub fn load_transcript(session: AgentSession) -> TranscriptResult needs { std.sy
 pub fn load_transcript_structured(
     session: AgentSession,
     tz_offset_s: i64,
-) -> TranscriptResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> TranscriptResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Sqlite } {
     let res = load_transcript(session)
     if res.messages.len() > 0u64 {
         res.items = build_chat_items(res.messages.view_of(), session.provider, tz_offset_s)
@@ -1449,7 +1449,7 @@ priv fn tr_oldest_order(mtimes: [i64], limit: u64) -> Vec<u64> {
 // JSONL transcripts (Claude, Factory, Pi, CommandCode, Grok)
 // ---------------------------------------------------------------------------
 
-priv fn tr_load_grok(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
+priv fn tr_load_grok(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs, Sqlite } {
     if s.source_path.ends_with(".jsonl") { return tr_load_jsonl(s.source_path, AgentProvider.Grok) }
     if chat_db_path(s.source_path) is .Some(_) { return tr_load_stored_chat(home_directory(), s.source_path) }
     let first_path = path_join(s.source_path, "chat_history.jsonl")
@@ -1464,7 +1464,7 @@ priv fn tr_load_grok(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, s
 
 // A chat's database has the tool output but drops what was summarised away; its log keeps
 // every message. The one in which more was said is shown.
-priv fn tr_load_stored_chat(home: str, dir: str) -> LoadedTranscript needs { std.sys.Fs } {
+priv fn tr_load_stored_chat(home: str, dir: str) -> LoadedTranscript needs { std.sys.Fs, Sqlite } {
     let out = LoadedTranscript { messages: Vec.new<TranscriptMessage>() }
     if read_stored_chat(dir, .Newest, TR_MAX_MESSAGES, TR_STORED_MAX_BYTES) is .Some(chat) {
         out.truncated_large_file = chat.cut
@@ -1729,35 +1729,11 @@ priv fn tr_generic_json(mut out: Vec<TranscriptMessage>, object: std.json.Value,
 // SQLite helpers
 // ---------------------------------------------------------------------------
 
-priv fn tr_cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
-    match rows.cell(row, col) {
-        .Some(cell) => cell.as_str(),
-        .None => .None,
-    }
-}
-
-priv fn tr_cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
-    match rows.cell(row, col) {
-        .Some(cell) => cell.as_i64(),
-        .None => .None,
-    }
-}
-
-priv fn tr_cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
-    match rows.cell(row, col) {
-        .Some(cell) => {
-            if cell.is_null() { return .None }
-            cell.as_f64()
-        }
-        .None => .None,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Codex (direct rollout read + single-pass response_item / event_msg fallback)
 // ---------------------------------------------------------------------------
 
-priv fn tr_load_codex(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
+priv fn tr_load_codex(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs, Sqlite } {
     if s.source_path.contains(".jsonl") && log_on_disk(s.source_path) is .Some(path) {
         return tr_load_codex_rollout(path)
     }
@@ -1996,16 +1972,16 @@ priv fn tr_read_codex_rollout(path: str, window: u64) -> LoadedTranscript needs 
     }
 }
 
-priv fn tr_codex_rollout_path(session_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn tr_codex_rollout_path(session_id: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     let home = home_directory()
     let db_path = path_join(home, ".codex/state_5.sqlite")
     if !tr_path_exists(db_path) { return .None }
-    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return .None }
-    defer bsqlite.Database.close(move db)
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id.clone())]
+    let db = try { Database.open(db_path)? } catch { _ => return .None }
+    defer Database.close(move db)
+    let params: Vec<SqlValue> = [SqlValue.text(session_id.clone())]
     let rows = try { db.query_params("SELECT rollout_path FROM threads WHERE id = ? LIMIT 1", params.view_of())? } catch { _ => return .None }
     if rows.len() == 0u64 { return .None }
-    let path = tr_cell_str(rows, 0u64, 0u64) ?? ""
+    let path = rows.text(0u64, 0u64) ?? ""
     if path.is_empty() { return .None }
     .Some(path)
 }
@@ -2014,7 +1990,7 @@ priv fn tr_codex_rollout_path(session_id: str) -> Option<str> needs { std.sys.En
 // OpenCode (2 indexed queries + in-memory part grouping)
 // ---------------------------------------------------------------------------
 
-priv fn tr_load_opencode(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
+priv fn tr_load_opencode(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs, Sqlite } {
     let current = tr_opencode_current(path_join(home_directory(), ".local/share/opencode/opencode.db"), s.session_id)
     if current.messages.len() > 0u64 { return current }
     let db_messages = tr_opencode_db(s)
@@ -2036,21 +2012,21 @@ priv fn tr_load_opencode(s: AgentSession) -> LoadedTranscript needs { std.sys.En
 
 // Current versions keep messages in `session_message`, and long replies in `session_part`.
 // Sessions from before that were copied over, so the older tables are only a fallback.
-priv fn tr_opencode_current(db_path: str, session_id: str) -> LoadedTranscript needs { std.sys.Fs } {
+priv fn tr_opencode_current(db_path: str, session_id: str) -> LoadedTranscript needs { std.sys.Fs, Sqlite } {
     let out = LoadedTranscript { messages: Vec.new<TranscriptMessage>() }
     if !tr_path_exists(db_path) { return out }
     // Until it is known that there is nothing to read.
     out.unread = true
-    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
+    let db = try { Database.open(db_path)? } catch { _ => return out }
+    defer Database.close(move db)
 
     // Newest first, a page at a time: one message can hold megabytes of tool output.
-    let pages = Vec.new<bsqlite.RowSet>()
+    let pages = Vec.new<Rows>()
     let count: u64 = 0u64
     let bytes: u64 = 0u64
     let before = std.i64.MAX
     loop {
-        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id), bsqlite.OwnedVal.Int(before)]
+        let params: Vec<SqlValue> = [SqlValue.text(session_id), SqlValue.Int(before)]
         let sql = "SELECT id, type, time_created, data, seq FROM session_message WHERE session_id = ?1 AND seq < ?2 AND type IN ('user', 'assistant') ORDER BY seq DESC LIMIT ${TR_OPENCODE_PAGE}"
         let rows = try { db.query_params(sql, params.view_of())? } catch { _ => break }
         let n = rows.len()
@@ -2058,8 +2034,8 @@ priv fn tr_opencode_current(db_path: str, session_id: str) -> LoadedTranscript n
             out.unread = count > 0u64
             break
         }
-        for r in 0u64..n { bytes += (tr_cell_str(rows, r, 3u64) ?? "").len() }
-        before = tr_cell_i64(rows, n - 1u64, 4u64) ?? 0i64
+        for r in 0u64..n { bytes += (rows.text(r, 3u64) ?? "").len() }
+        before = rows.int(n - 1u64, 4u64) ?? 0i64
         count += n
         pages.push(move rows)
         if n < TR_OPENCODE_PAGE { break }
@@ -2073,13 +2049,13 @@ priv fn tr_opencode_current(db_path: str, session_id: str) -> LoadedTranscript n
         let rows = pages[pages.len() - 1u64 - p]
         for k in 0u64..rows.len() {
             let r = rows.len() - 1u64 - k
-            let id = tr_cell_str(rows, r, 0u64) ?? ""
-            let .Some(data) = json_parse_text(tr_cell_str(rows, r, 3u64) ?? "") else { continue }
-            let timestamp: Option<std.time.Timestamp> = match tr_cell_f64(rows, r, 2u64) {
+            let id = rows.text(r, 0u64) ?? ""
+            let .Some(data) = json_parse_text(rows.text(r, 3u64) ?? "") else { continue }
+            let timestamp: Option<std.time.Timestamp> = match rows.real(r, 2u64) {
                 .Some(ms) => timestamp_from_numeric(ms),
                 .None => .None,
             }
-            if (tr_cell_str(rows, r, 1u64) ?? "") == "user" {
+            if (rows.text(r, 1u64) ?? "") == "user" {
                 if clean_text(json_str(data, "text") ?? "") is .Some(text) {
                     out.messages.push(tr_plain_message(id, .User, text, timestamp, .None))
                 }
@@ -2097,11 +2073,11 @@ priv fn tr_opencode_current(db_path: str, session_id: str) -> LoadedTranscript n
 
 priv fn tr_opencode_reply(
     mut out: Vec<TranscriptMessage>,
-    mut db: bsqlite.Database,
+    mut db: Database,
     id: str,
     data: std.json.Value,
     timestamp: Option<std.time.Timestamp>,
-) needs { std.sys.Fs } {
+) needs { Sqlite } {
     let parts = Vec.new<std.json.Value>()
     if data.get_view("content") is .Some(content) && content.is_array() {
         for i in 0u64..content.len() {
@@ -2109,11 +2085,11 @@ priv fn tr_opencode_reply(
         }
     }
     if parts.is_empty() {
-        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+        let params: Vec<SqlValue> = [SqlValue.text(id)]
         let sql = "SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal LIMIT 40"
         if (try db.query_params(sql, params.view_of())) is .Ok(rows) {
             for r in 0u64..rows.len() {
-                if json_parse_text(tr_cell_str(rows, r, 0u64) ?? "") is .Some(part) { parts.push(move part) }
+                if json_parse_text(rows.text(r, 0u64) ?? "") is .Some(part) { parts.push(move part) }
             }
         }
     }
@@ -2171,30 +2147,30 @@ priv fn tr_opencode_messages(mut out: Vec<TranscriptMessage>, parts: [std.json.V
     }
 }
 
-priv fn tr_opencode_db(session: AgentSession) -> Vec<TranscriptMessage> needs { std.sys.Env, std.sys.Fs } {
+priv fn tr_opencode_db(session: AgentSession) -> Vec<TranscriptMessage> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     let out = Vec.new<TranscriptMessage>()
     let home = home_directory()
     let db_path = path_join(home, ".local/share/opencode/opencode.db")
     if !tr_path_exists(db_path) { return out }
-    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return out }
-    defer bsqlite.Database.close(move db)
+    let db = try { Database.open(db_path)? } catch { _ => return out }
+    defer Database.close(move db)
 
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session.session_id.clone())]
+    let params: Vec<SqlValue> = [SqlValue.text(session.session_id.clone())]
     let msg_sql = "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 140"
     let msg_rows = try { db.query_params(msg_sql, params.view_of())? } catch { _ => return out }
     if msg_rows.len() == 0u64 { return out }
 
     let parts_by_msg = Map.new<str, Vec<str>>()
     let part_sql = "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 2000"
-    let part_rows_opt: Option<bsqlite.RowSet> = try {
-        Option<bsqlite.RowSet>.Some(db.query_params(part_sql, params.view_of())?)
+    let part_rows_opt: Option<Rows> = try {
+        Option<Rows>.Some(db.query_params(part_sql, params.view_of())?)
     } catch {
         _ => .None
     }
     if part_rows_opt is .Some(part_rows) {
         for pr in 0..part_rows.len() {
-            let mid = tr_cell_str(part_rows, pr, 0u64) ?? ""
-            let pdata = tr_cell_str(part_rows, pr, 1u64) ?? ""
+            let mid = part_rows.text(pr, 0u64) ?? ""
+            let pdata = part_rows.text(pr, 1u64) ?? ""
             if mid.is_empty() || pdata.is_empty() { continue }
             let allow = match parts_by_msg.get_view(mid) {
                 .Some(existing) => existing.len() < 40u64,
@@ -2207,9 +2183,9 @@ priv fn tr_opencode_db(session: AgentSession) -> Vec<TranscriptMessage> needs { 
     }
 
     for r in 0..msg_rows.len() {
-        let message_id = tr_cell_str(msg_rows, r, 0u64) ?? ""
+        let message_id = msg_rows.text(r, 0u64) ?? ""
         if message_id.is_empty() { continue }
-        let message_data = tr_cell_str(msg_rows, r, 2u64) ?? ""
+        let message_data = msg_rows.text(r, 2u64) ?? ""
         if message_data.is_empty() { continue }
         let message_obj = match json_parse_text(message_data) {
             .Some(v) => v,
@@ -2239,7 +2215,7 @@ priv fn tr_opencode_db(session: AgentSession) -> Vec<TranscriptMessage> needs { 
         }
         let timestamp: Option<std.time.Timestamp> = match created {
             .Some(t) => .Some(t),
-            .None => match tr_cell_f64(msg_rows, r, 1u64) {
+            .None => match msg_rows.real(r, 1u64) {
                 .Some(secs) => timestamp_from_numeric(secs),
                 .None => .None,
             },
@@ -2372,13 +2348,16 @@ test "more of a log is read when its end is one huge line" {
 }
 
 test "current OpenCode sessions show their chat" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = tmp.path()
         {
-            let db = bsqlite.Database.open_rw("/o.db")?
-            defer bsqlite.Database.close(move db)
-            let _ = db.exec("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)")?
-            let _ = db.exec("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal))")?
-            let _ = db.exec("""
+            let db = Database.open_rw("${at}/o.db")?
+            defer Database.close(move db)
+            db.exec("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)")?
+            db.exec("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal))")?
+            db.exec("""
 INSERT INTO session_message VALUES
 ('u1', 's', 'user', 1, 1787923228278, '{"text":"List the files"}'),
 ('m1', 's', 'model-switched', 2, 1787923228279, '{}'),
@@ -2387,30 +2366,33 @@ INSERT INTO session_message VALUES
 ('a3', 's', 'assistant', 5, 1787923228282, '{"content":[],"error":{"message":"Authentication required."}}'),
 ('u2', 'other', 'user', 1, 1787923228283, '{"text":"Not this one"}')
 """)?
-            let _ = db.exec("""
+            db.exec("""
 INSERT INTO session_part VALUES
 ('a2', 1, '{"type":"text","text":"That is all."}'),
 ('a2', 0, '{"type":"tool","name":"read","state":{"input":{"path":"a.txt"},"content":[{"type":"text","text":"hello"}]}}')
 """)?
         }
-        let loaded = tr_opencode_current("/o.db", "s")
+        let loaded = tr_opencode_current("${at}/o.db", "s")
         assert tr_said(loaded) == "You: List the files\nAssistant: Two files.\nTool: Tool: read\nAssistant: That is all.\nEvent: Error\n"
         assert loaded.messages[2u64].text.contains("a.txt")
         assert loaded.messages[2u64].text.contains("hello")
-        assert tr_opencode_current("/o.db", "unused").messages.is_empty()
+        assert tr_opencode_current("${at}/o.db", "unused").messages.is_empty()
     }
 }
 
 test "a Grok chat shows its tools, or its log when that has more of it" {
-    provide { std.sys.MemFs } {
-        let dir = "/h/.grok/agent-host/sessions/c"
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let at = tmp.path()
+        let dir = "${at}/h/.grok/agent-host/sessions/c"
         save_test_chat(dir, "{}")?
-        let stored = tr_load_stored_chat("/h", dir)
+        let stored = tr_load_stored_chat("${at}/h", dir)
         assert tr_said(stored) == "You: List the files\nTool: Tool call: Glob\nTool: Tool result: Glob\nAssistant: One file.\n"
         assert stored.messages[1u64].text.contains("*.md")
         assert stored.messages[2u64].text.contains("a.md")
 
-        let logs = "/h/.grok/agent-host/projects/p/agent-transcripts/c"
+        let logs = "${at}/h/.grok/agent-host/projects/p/agent-transcripts/c"
         std.sys.Fs.make_dir_all(logs)?
         let log = """
 {"role":"user","message":{"content":[{"type":"text","text":"<user_query>List the files</user_query>"}]}}
@@ -2420,12 +2402,12 @@ test "a Grok chat shows its tools, or its log when that has more of it" {
 {"role":"user","message":{"content":[{"type":"text","text":"<user_query>Delete it</user_query>"}]}}
 """
         std.sys.Fs.write("${logs}/c.jsonl", std.bytes.of_str(log))?
-        assert tr_said(tr_load_stored_chat("/h", dir)) == "You: List the files\nTool: Tool call: Glob\nAssistant: One file.\nYou: Delete it\n"
+        assert tr_said(tr_load_stored_chat("${at}/h", dir)) == "You: List the files\nTool: Tool call: Glob\nAssistant: One file.\nYou: Delete it\n"
     }
 }
 
 test "only a session that was read and has no reply counts as empty" {
-    provide { std.sys.MemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, Sqlite } {
         let session = AgentSession.new(.Factory, "d", "Droid", "/d.jsonl")
         // The log is gone.
         assert !load_transcript(session.clone()).nothing_said

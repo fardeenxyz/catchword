@@ -98,27 +98,27 @@ priv fn emit_event(
 }
 
 // ---------------------------------------------------------------------------
-// Persistent linear bsqlite.Database helpers
+// Persistent linear Database helpers
 // ---------------------------------------------------------------------------
 
-priv fn close_opt_db(move opt_db: Option<bsqlite.Database>) needs { std.sys.Fs } {
+priv fn close_opt_db(move opt_db: Option<Database>) needs { Sqlite } {
     match move opt_db {
-        .Some(db) => bsqlite.Database.close(move db),
+        .Some(db) => Database.close(move db),
         .None => (),
     }
 }
 
 priv fn db_put_back(
-    mut opt_db: Option<bsqlite.Database>,
-    move db: bsqlite.Database,
-) needs { std.sys.Fs } {
+    mut opt_db: Option<Database>,
+    move db: Database,
+) needs { Sqlite } {
     let old = std.mem.replace(mut opt_db, .Some(move db))
     close_opt_db(move old)
 }
 
 priv fn db_load_catalog(
-    mut opt_db: Option<bsqlite.Database>,
-) -> CatalogLoadResult needs { std.sys.Env, std.sys.Fs } {
+    mut opt_db: Option<Database>,
+) -> CatalogLoadResult needs { std.sys.Env, std.sys.Fs, Sqlite } {
     match std.mem.replace(mut opt_db, .None) {
         .Some(db) => {
             let res = load_catalog_from_db(mut db)
@@ -136,10 +136,10 @@ priv fn db_load_catalog(
 }
 
 priv fn db_save_catalog(
-    mut opt_db: Option<bsqlite.Database>,
+    mut opt_db: Option<Database>,
     sessions: [AgentSession],
     watermarks: Map<str, FileStamp>,
-) needs { std.sys.Fs } {
+) needs { Sqlite } {
     match std.mem.replace(mut opt_db, .None) {
         .Some(db) => {
             save_catalog_to_db(mut db, sessions, watermarks)
@@ -152,13 +152,13 @@ priv fn db_save_catalog(
 // Sends the window its list. The catalog keeps every session, so that a scan can tell what
 // changed; the window gets those with something in them.
 priv fn emit_catalog(
-    mut opt_db: Option<bsqlite.Database>,
+    mut opt_db: Option<Database>,
     sessions: [AgentSession],
     from_cache: bool,
     scan_seq: u64,
     ev_sink: std.sync.Sink<WorkerEvent>,
     wake_w: i32,
-) needs { std.sys.Fs, std.os.Libc } {
+) needs { std.os.Libc, Sqlite } {
     let listed = match std.mem.replace(mut opt_db, .None) {
         .Some(db) => {
             let kept = without_empty_sessions(mut db, sessions)
@@ -171,8 +171,8 @@ priv fn emit_catalog(
 }
 
 priv fn db_indexed_stamps(
-    mut opt_db: Option<bsqlite.Database>,
-) -> Option<Map<str, FileStamp>> needs { std.sys.Fs } {
+    mut opt_db: Option<Database>,
+) -> Option<Map<str, FileStamp>> needs { Sqlite } {
     match std.mem.replace(mut opt_db, .None) {
         .Some(db) => {
             let stamps = indexed_stamps_from_db(mut db)
@@ -184,9 +184,9 @@ priv fn db_indexed_stamps(
 }
 
 priv fn db_upsert_docs(
-    mut opt_db: Option<bsqlite.Database>,
+    mut opt_db: Option<Database>,
     docs: [SearchDocument],
-) needs { std.sys.Fs } {
+) needs { Sqlite } {
     if docs.len() == 0u64 { return }
     match std.mem.replace(mut opt_db, .None) {
         .Some(db) => {
@@ -198,10 +198,10 @@ priv fn db_upsert_docs(
 }
 
 priv fn db_search_transcripts(
-    mut opt_db: Option<bsqlite.Database>,
+    mut opt_db: Option<Database>,
     query: str,
     limit: u64,
-) -> Vec<TranscriptSearchHit> needs { std.sys.Env, std.sys.Fs } {
+) -> Vec<TranscriptSearchHit> needs { std.sys.Env, std.sys.Fs, Sqlite } {
     let taken = std.mem.replace(mut opt_db, .None)
     let db = match move taken {
         .Some(existing) => move existing,
@@ -241,13 +241,13 @@ priv fn session_needs_index(s: AgentSession, stamps: Map<str, FileStamp>) -> boo
 }
 
 priv fn index_stale_sessions(
-    mut opt_db: Option<bsqlite.Database>,
+    mut opt_db: Option<Database>,
     sessions: [AgentSession],
     scan_seq: u64,
     cmd_ch: std.sync.Channel<ScanCmd>,
     ev_sink: std.sync.Sink<WorkerEvent>,
     wake_w: i32,
-) -> IndexYield needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+) -> IndexYield needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, Sqlite } {
     let stamps = match db_indexed_stamps(mut opt_db) {
         .Some(s) => move s,
         .None => return IndexYield.Done,
@@ -341,8 +341,8 @@ pub fn scanner_worker(
     cmd_ch: std.sync.Channel<ScanCmd>,
     ev_sink: std.sync.Sink<WorkerEvent>,
     wake_w: i32,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
-    let opt_db: Option<bsqlite.Database> = open_search_writer()
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Sqlite } {
+    let opt_db: Option<Database> = open_search_writer()
     defer close_opt_db(move opt_db)
 
     // Startup Phase 1 (<3ms): load cached catalog from SQLite and display immediately.
@@ -558,7 +558,7 @@ pub fn transcript_worker(
     ev_sink: std.sync.Sink<WorkerEvent>,
     scan_sink: std.sync.Sink<ScanCmd>,
     wake_w: i32,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, Sqlite } {
     let cache = Vec.with_capacity<CachedTranscript>(TRANSCRIPT_LRU_CAP)
 
     loop {
@@ -638,8 +638,8 @@ pub fn search_worker(
     cmd_ch: std.sync.Channel<SearchCmd>,
     ev_sink: std.sync.Sink<WorkerEvent>,
     wake_w: i32,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
-    let opt_db: Option<bsqlite.Database> = .None
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, Sqlite } {
+    let opt_db: Option<Database> = .None
     defer close_opt_db(move opt_db)
 
     loop {

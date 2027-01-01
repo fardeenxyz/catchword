@@ -27,7 +27,7 @@ Needs an Apple Silicon Mac and Blood 0.0.28 or later. Resuming needs Ghostty in 
 
 - **Zero-poll event-driven UI (`0.0%` idle CPU):** No polling timers. Four independent worker lanes (`scanner_worker`, `transcript_worker`, `search_worker`, `action_worker`) communicate over `std.sync.Channel` and wake the UI instantaneously via a non-blocking Unix socket pair registered with `Shell.fd`.
 - **Fenwick-tree virtualized lists (`ui.VList` + `v.list`):** Both the session sidebar (1,250+ sessions) and the document-style chat transcript are virtualized with measured height feedback (`VList.measured`), hoisted per-frame styles, indexed keys (`v.col_ix`), and Paint-only hover states.
-- **SQLite WAL catalog + incremental scanning:** Catalog metadata, provider watermarks, index stamps, and FTS5 transcript documents live in `~/Library/Application Support/Catchword/search.sqlite` (`WAL`, `synchronous = NORMAL`, 16 MiB cache, `open_rw_trusted`, prepared statements).
+- **SQLite WAL catalog + incremental scanning:** Catalog metadata, provider watermarks, index stamps, and FTS5 transcript documents live in `~/Library/Application Support/Catchword/search.sqlite` (`WAL`, `synchronous = NORMAL`, 16 MiB cache, prepared statements). It uses the SQLite that is part of macOS, which keeps the app at about 2 MB.
   - Startup opens the window immediately and loads the SQLite catalog asynchronously (~18 ms).
   - Parallel 7-provider incremental scanning (`scope { fork { ... } }`) uses depth-pruned directory walks, bounded head reads (`Fs.read_at`), and `(mtime_ns, size)` / DB+WAL watermark checks — warm refreshes finish in ~17 ms with zero reads on unchanged files.
 - **Instant transcripts & 32-entry LRU cache:** Large JSONL files (including 600 MB+ Claude sessions) use bounded tail reads (`read_file_tail_lines`, ~7 ms), strip injected XML wrapper boilerplate (`<t3_code_instructions>`, `<system-reminder>`, `<environment_context>`, `<user_request>`), group consecutive tool calls into collapsed disclosure bars, and pre-parse markdown headings, bullets, and fenced code blocks off the UI thread.
@@ -51,6 +51,7 @@ Needs an Apple Silicon Mac and Blood 0.0.28 or later. Resuming needs Ghostty in 
 | `providers.blood` | Parallel incremental 7-provider scanner with bounded head reads & depth-pruned walks |
 | `transcripts.blood` | Bounded tail-read parsers, XML stripping, tool-call grouping, markdown/code block structuring |
 | `search.blood` | SQLite WAL v2 catalog/watermarks/stamps/FTS5 store, persistent handles, O(1) snippet windowing |
+| `sqlite.blood` | Small layer over the SQLite in macOS; reads other tools' databases without leaving files beside them |
 | `worker.blood` | Event-driven 4-lane workers (`scanner`, `transcript` + 32-entry LRU, `search`, `action`) + wakeup pipe |
 | `app_logic.blood` | Precomputed `SessionDisplay` builders, O(1) ID map, zero-alloc fast filtering |
 | `app_state.blood` | `Msg`, `AppState`, sidebar & chat `VList` management, tool expansion, drawer/menu/toast state |
