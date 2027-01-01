@@ -33,7 +33,7 @@ cp packaging/Info.plist "$app/Contents/"
 cp packaging/AppIcon.icns "$app/Contents/Resources/"
 cp catchword "$app/Contents/MacOS/"
 
-codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app"
+codesign --force --deep --options runtime --entitlements packaging/entitlements.plist --timestamp --sign "$SIGN_IDENTITY" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 # Stage a clean drag-to-Applications DMG.
@@ -55,7 +55,7 @@ else
     echo "      Store once with: xcrun notarytool store-credentials catchword-notary --apple-id YOU --team-id YOUR_TEAM_ID"
 fi
 
-shasum -a 256 "$dmg" > "${dmg}.sha256"
+(cd dist && shasum -a 256 "Catchword-${version}-arm64.dmg") > "${dmg}.sha256"
 echo "app: $app"
 echo "dmg: $dmg"
 echo "sha256: $(cat "${dmg}.sha256")"

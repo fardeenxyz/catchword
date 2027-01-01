@@ -34,7 +34,7 @@ blood test
 blood build -o catchword && ./catchword
 ```
 
-Requires macOS 15.0 or later on Apple Silicon. Building from source requires [Blood](https://blood-lang.org) `0.0.29` (Blood is pre-alpha; `package.blood` pins the toolchain version so newer releases switch automatically). Resuming sessions requires Ghostty in `/Applications`. The `Resume` dropdown can also open a session's folder in Cursor, Rex, or Zed.
+Requires macOS 15.0 or later on Apple Silicon. Building from source requires [Blood](https://blood-lang.org) `0.0.29` (Blood is pre-alpha; `package.blood` pins the toolchain version so newer releases switch automatically). Resuming sessions works in Ghostty or Rex. The `Resume` dropdown can also open a session's folder in Cursor or Zed.
 
 ## Architecture & Performance
 
@@ -51,7 +51,7 @@ Requires macOS 15.0 or later on Apple Silicon. Building from source requires [Bl
 - **Transcript:** your messages sit in a bubble on the right and replies are plain text. Inline code, emphasis, links, lists, tables and code blocks are rendered. Tool calls collapse to one line.
 - **Logos:** provider SVGs are stored in `assets/logos/` (origins, checksums, and modifications in `assets/logos/SOURCES.md`). Embedded copies in `logos.blood` adjust viewBoxes and fills for dark/light surfaces, alongside Simple Icons / Dashboard Icons marks for Ghostty, Cursor, Rex, and Zed.
 - **Tokens:** colors, type sizes and shared controls live in `ui_theme.blood`.
-- **Keyboard shortcuts:** `↑`/`↓` navigate sessions · `⌘I` show session info · `⌘R` refresh · `⌘↩` resume in Ghostty tab · `⇧⌘↩` resume in new window · `⇧⌘C` copy resume command · `Esc` close a popover or clear search.
+- **Keyboard shortcuts:** `↑`/`↓` navigate sessions · `⌘I` show session info · `⌘R` refresh · `⌘↩` resume in preferred terminal (Ghostty or Rex) · `⇧⌘↩` resume in new window/session · `⇧⌘C` copy resume command · `Esc` close a popover or clear search.
 
 ## Package layout
 
