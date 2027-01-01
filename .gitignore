@@ -9,3 +9,8 @@
 
 # macOS
 .DS_Store
+
+# Local secrets and signing material
+.env
+*.p12
+*.p8

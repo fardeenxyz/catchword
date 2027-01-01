@@ -2,7 +2,7 @@
 # Builds dist/Catchword.app from source and signs it for this Mac.
 set -eu
 cd "$(dirname "$0")/.."
-PATH="$HOME/.blood/bin:$PATH"
+PATH="$PATH:$HOME/.blood/bin"
 # Small rather than fast: drawing and reading stay far quicker than anyone can see.
 # --strip-blame leaves out the source lines a crash report would name.
 BLOOD_CPU=native blood build --release --opt z --lto full --strip-blame -o catchword

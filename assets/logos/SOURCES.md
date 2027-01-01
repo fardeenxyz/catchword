@@ -70,3 +70,15 @@ Pi and OpenCode are also placed so their grid falls on whole pixels at 64 px and
 - viewBox: `0 0 34 32` to `0.16 -1.01 34.01 34.01`
 - Other changes: Fill `currentColor` to #EDEDED (two paths).
 - Note: The brand page (https://spacexsi.com/legal/brand-guidelines) only offers the company's SpaceX marks, not a Grok symbol. It asks that its logos be used without alteration. The Grok favicon has the same mark on a black tile with a blur filter.
+
+## Launch target icons (embedded in `logos.blood` only)
+
+These four marks are used in the `Resume` split button and its dropdown menu to identify each target app.
+They are excluded from Catchword's MIT license, belong to their respective owners, and imply no endorsement.
+
+- **Ghostty**: retrieved from [Simple Icons](https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/ghostty.svg) (CC0 collection; trademark remains with the owner). Recolored to `#161616` on the light `Resume` button and `#EDEDED` in the dark dropdown menu.
+- **Cursor**: retrieved from [Simple Icons](https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/cursor.svg) (CC0 collection; trademark remains with the owner). Recolored to `#EDEDED`.
+- **Zed**: retrieved from [Simple Icons](https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/zedindustries.svg) (CC0 collection; trademark remains with the owner). Recolored to `#EDEDED`.
+- **Rex (Superlogical)**: retrieved from [Dashboard Icons](https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/rex.svg) (`homarr-labs/dashboard-icons`, Apache-2.0 collection; trademark remains with the owner). Recolored to `#EDEDED`.
+
+If any owner objects to the use or recoloring of their mark, open an issue and it will be replaced or removed.

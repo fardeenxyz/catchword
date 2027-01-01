@@ -2,18 +2,22 @@
 # Builds a portable, Developer ID-signed release DMG for Apple Silicon Macs (macOS 15+).
 #
 # Usage:
-#   packaging/release.sh                                  # build, sign, create DMG + sha256
-#   NOTARY_PROFILE=catchword-notary packaging/release.sh  # also notarize, staple, and assess
+#   SIGN_IDENTITY="Developer ID Application: ..." packaging/release.sh
+#   SIGN_IDENTITY="Developer ID Application: ..." NOTARY_PROFILE=catchword-notary packaging/release.sh
 #
-# Overrides:
-#   SIGN_IDENTITY="Developer ID Application: ..."
+# Optional:
 #   NOTARY_PROFILE="<xcrun notarytool keychain profile>"
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$PATH:$HOME/.blood/bin"
 
-SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: Fardeen Khan (9RNLUMBVZ4)}"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+
+if [ -z "$SIGN_IDENTITY" ]; then
+    echo "error: SIGN_IDENTITY is required (e.g. SIGN_IDENTITY=\"Developer ID Application: Name (TEAMID)\")." >&2
+    exit 1
+fi
 
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" packaging/Info.plist)
 app="dist/Catchword.app"
@@ -48,7 +52,7 @@ if [ -n "$NOTARY_PROFILE" ]; then
     spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 else
     echo "note: NOTARY_PROFILE not set; skipping notarization and stapling."
-    echo "      Store once with: xcrun notarytool store-credentials catchword-notary --apple-id YOU --team-id 9RNLUMBVZ4"
+    echo "      Store once with: xcrun notarytool store-credentials catchword-notary --apple-id YOU --team-id YOUR_TEAM_ID"
 fi
 
 shasum -a 256 "$dmg" > "${dmg}.sha256"

@@ -6,6 +6,12 @@ In old books, the catchword is the word printed at the foot of a page so the rea
 
 ![Catchword](docs/main-window.png)
 
+## Download
+
+Signed and notarized Apple Silicon DMGs (macOS 15.0+) are published on [catchword-releases](https://github.com/fardeenxyz/catchword-releases/releases/latest) (landing page: [fardeenxyz.github.io/catchword-releases](https://fardeenxyz.github.io/catchword-releases/)).
+
+Catchword reads local agent session files directly and stores a searchable copy in `~/Library/Application Support/Catchword/search.sqlite`. It makes no network requests.
+
 ## Build
 
 ```sh
@@ -16,8 +22,8 @@ open dist/Catchword.app
 For a distributable release (portable Apple Silicon build, hardened Developer ID signing, `.dmg` and SHA-256 checksum):
 
 ```sh
-packaging/release.sh
-NOTARY_PROFILE=catchword-notary packaging/release.sh   # also notarize, staple, and assess
+SIGN_IDENTITY="Developer ID Application: Your Name (YOUR_TEAM_ID)" packaging/release.sh
+SIGN_IDENTITY="Developer ID Application: Your Name (YOUR_TEAM_ID)" NOTARY_PROFILE=catchword-notary packaging/release.sh
 ```
 
 While working on it:
@@ -28,7 +34,7 @@ blood test
 blood build -o catchword && ./catchword
 ```
 
-Requires macOS 15.0 or later on Apple Silicon (and Blood 0.0.28+ to build from source). Resuming sessions requires Ghostty in `/Applications`.
+Requires macOS 15.0 or later on Apple Silicon. Building from source requires [Blood](https://blood-lang.org) `0.0.29` (Blood is pre-alpha; `package.blood` pins the toolchain version so newer releases switch automatically). Resuming sessions requires Ghostty in `/Applications`. The `Resume` dropdown can also open a session's folder in Cursor, Rex, or Zed.
 
 ## Architecture & Performance
 
@@ -43,7 +49,7 @@ Requires macOS 15.0 or later on Apple Silicon (and Blood 0.0.28+ to build from s
 
 - **Two panes:** a 296 pt sidebar (search, tool filter, sessions grouped by date) and the transcript. Session details open in a popover under the info button (`⌘I`).
 - **Transcript:** your messages sit in a bubble on the right and replies are plain text. Inline code, emphasis, links, lists, tables and code blocks are rendered. Tool calls collapse to one line.
-- **Logos:** each tool's own SVG from a first-party source, kept unmodified in `assets/logos/` with origins and checksums in `assets/logos/SOURCES.md`.
+- **Logos:** provider SVGs are stored in `assets/logos/` (origins, checksums, and modifications in `assets/logos/SOURCES.md`). Embedded copies in `logos.blood` adjust viewBoxes and fills for dark/light surfaces, alongside Simple Icons / Dashboard Icons marks for Ghostty, Cursor, Rex, and Zed.
 - **Tokens:** colors, type sizes and shared controls live in `ui_theme.blood`.
 - **Keyboard shortcuts:** `↑`/`↓` navigate sessions · `⌘I` show session info · `⌘R` refresh · `⌘↩` resume in Ghostty tab · `⇧⌘↩` resume in new window · `⇧⌘C` copy resume command · `Esc` close a popover or clear search.
 
@@ -54,7 +60,7 @@ Requires macOS 15.0 or later on Apple Silicon (and Blood 0.0.28+ to build from s
 | `main.blood` | Window, `Shell.fd` wakeup loop, GPU logo upload, `VList.measured` feedback, 4-worker lifecycle |
 | `models.blood` | Provider enums, `AgentSession`, `ChatBlock`, `ToolEntry`, `ChatItem`, `TranscriptResult` |
 | `idle_frames.blood` | Metal drawable cap, idle framebuffer release, occlusion check, `Cocoa` FFI |
-| `logos.blood` | The seven vendor SVGs from `assets/logos/`, rendered once and uploaded as textures |
+| `logos.blood` | Provider and launch-target SVGs rendered once and uploaded as GPU textures |
 | `providers.blood` | Parallel incremental 7-provider scanner (`max_concurrency = 2`) with bounded head reads |
 | `transcripts.blood` | Bounded tail-read parsers, XML stripping, tool-call grouping, markdown/code block structuring |
 | `search.blood` | SQLite WAL catalog/watermarks/stamps/FTS5 store, streaming queries, UTF-8 snippet windowing |
@@ -74,3 +80,11 @@ Requires macOS 15.0 or later on Apple Silicon (and Blood 0.0.28+ to build from s
 | `packaging/` | App icon, `Info.plist`, local bundle script (`build-app.sh`), and release DMG script (`release.sh`) |
 | `util.blood` | Bounded file I/O, fast UTF-8/text cleaners, XML stripping, non-cloning JSON helpers, timestamps |
 | `logic_tests.blood` | Unit tests across logic, search, SQLite v2, and Ghostty helpers |
+
+## Contributing
+
+Run `blood check` and `blood test` before opening a pull request. Never attach real transcripts, session databases, or local paths in issues or PRs. Open an issue before starting large changes.
+
+## License
+
+Catchword's source code is released under the [MIT License](LICENSE). Third-party product names and logos belong to their respective owners, are excluded from the MIT license, and imply no endorsement. See `assets/logos/SOURCES.md` for origins and modifications.
