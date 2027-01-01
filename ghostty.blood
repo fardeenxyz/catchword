@@ -6,6 +6,75 @@ pub enum GhosttyPlacement {
     NewWindow
 }
 
+@derive(Copy, Eq, Show)
+pub enum OpenTarget {
+    Ghostty
+    Cursor
+    Rex
+    Zed
+}
+
+pub fn OpenTarget.label(t: OpenTarget) -> str {
+    match t {
+        OpenTarget.Ghostty => "Ghostty",
+        OpenTarget.Cursor => "Cursor",
+        OpenTarget.Rex => "Rex",
+        OpenTarget.Zed => "Zed",
+    }
+}
+
+pub fn OpenTarget.bundle_id(t: OpenTarget) -> str {
+    match t {
+        OpenTarget.Ghostty => "com.mitchellh.ghostty",
+        OpenTarget.Cursor => "com.todesktop.230313mzl4w4u92",
+        OpenTarget.Rex => "com.superlogical.rex",
+        OpenTarget.Zed => "dev.zed.Zed",
+    }
+}
+
+priv fn app_bundle_installed(names: [str]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for name in names {
+        if ghostty_path_exists("/Applications/${name}") { return true }
+    }
+    let home = home_directory()
+    if home.is_empty() { return false }
+    for name in names {
+        if ghostty_path_exists(path_join(home, "Applications/${name}")) { return true }
+    }
+    false
+}
+
+pub fn cursor_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    app_bundle_installed(["Cursor.app"])
+}
+
+pub fn rex_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    app_bundle_installed(["Rex Beta.app", "Rex.app"])
+}
+
+pub fn zed_installed() -> bool needs { std.sys.Env, std.sys.Fs } {
+    app_bundle_installed(["Zed.app"])
+}
+
+pub fn open_in_app(target: OpenTarget, folder: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let installed = match target {
+        OpenTarget.Ghostty => ghostty_installed(),
+        OpenTarget.Cursor => cursor_installed(),
+        OpenTarget.Rex => rex_installed(),
+        OpenTarget.Zed => zed_installed(),
+    }
+    if !installed {
+        return .Err("${target.label()} was not found in /Applications.")
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "-b")
+    std.sys.arg(mut cmd, target.bundle_id())
+    if !folder.is_empty() {
+        std.sys.arg(mut cmd, folder)
+    }
+    run_checked(cmd, "Could not open ${target.label()}.")
+}
+
 pub fn label(p: GhosttyPlacement) -> str {
     match p {
         GhosttyPlacement.ExistingWindowNewTab => "New Tab in Existing Window",

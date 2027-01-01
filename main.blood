@@ -84,11 +84,17 @@ pub fn main() -> u8 {
         let now_ns = std.time.wall_ns()
         let tz = local_offset_seconds(std.time.Timestamp { ns: now_ns })
         let ghostty_ok = ghostty_installed()
+        let cursor_ok = cursor_installed()
+        let rex_ok = rex_installed()
+        let zed_ok = zed_installed()
 
         let state = AppState {
             now_ns,
             tz_offset_s: tz,
             ghostty_available: ghostty_ok,
+            cursor_available: cursor_ok,
+            rex_available: rex_ok,
+            zed_available: zed_ok,
             wake_r_raw,
         }
 
@@ -123,6 +129,7 @@ pub fn main() -> u8 {
                     if move r.take_slot(slot_ix) is .Some(lw) {
                         if !state.logos.uploaded {
                             state.logos = upload_provider_logos(mut lw.sh)
+                            state.launch_logos = upload_launch_logos(mut lw.sh)
                             lw.session.invalidate()
                         }
                         if settle_lists(mut state, mut lw.session) { r.wake_now() }

@@ -12,6 +12,8 @@ priv const CONTROL_GAP_PT: f32 = 8.0
 priv const POPOVER_TOP_PT: f32 = DETAIL_HEADER_TOP_PT + (CONTROL_ROW_H_PT + CONTROL_PT) * 0.5 + 4.0
 priv const MORE_RIGHT_PT: f32 = BAR_INSET_R_PT
 priv const INFO_RIGHT_PT: f32 = BAR_INSET_R_PT + CONTROL_PT + CONTROL_GAP_PT
+priv const RESUME_RIGHT_PT: f32 = INFO_RIGHT_PT + CONTROL_PT + CONTROL_GAP_PT
+priv const RESUME_MENU_W_PT: f32 = 188.0
 priv const EDGE_INSET_PT: f32 = 16.0
 
 priv const MENU_W_PT: f32 = 232.0
@@ -37,36 +39,79 @@ priv fn session_can_resume(state: AppState, s: AgentSession) -> bool {
     s.resume_command is .Some(_) && state.ghostty_available
 }
 
-priv fn draw_resume_button(mut v: ui.View<Msg>, enabled: bool, why_not: str) {
-    let st = v.style(if enabled {
+priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, why_not: str) {
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(if enabled { tk_primary() } else { tk_raised() })
+        radius: RADIUS_ROW_PT
+        opacity: if enabled { 1.0 } else { 0.6 }
+    })
+    let main_st = v.style(if enabled {
         ui.Style {
-            bg: .Some(tk_primary())
             hover_bg: .Some(tk_primary_hover())
             pressed_bg: .Some(tk_primary_press())
             radius: RADIUS_ROW_PT
-            pad: ui.Insets.xy(12.0, 0.0)
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
         }
     } else {
-        ui.Style { bg: .Some(tk_raised()), radius: RADIUS_ROW_PT, pad: ui.Insets.xy(12.0, 0.0), opacity: 0.6 }
+        ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }
+    })
+    let chev_st = v.style(ui.Style {
+        bg: if state.resume_menu_open { .Some(tk_primary_press()) } else { .None }
+        hover_bg: .Some(tk_primary_hover())
+        pressed_bg: .Some(tk_primary_press())
+        radius: RADIUS_ROW_PT
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x161616u32, 0.16))
     })
     let label_st = v.style(ui.Style {
         font: ty_ui_med()
         color: .Some(if enabled { tk_primary_ink() } else { tk_ink_3() })
     })
-    v.row("btn-resume", ui.Box {
+    let icon_ink = if enabled { tk_primary_ink() } else { tk_ink_3() }
+
+    v.row("btn-resume-split", ui.Box {
         w: .Hug
         h: .Fixed { pt: CONTROL_PT }
+        gap: 0.0
         align: .Center
-        justify: .Center
-        style: st
+        style: wrap_st
     }, |mut v| {
-        v.text("res-lbl", "Resume", label_st)
+        v.row("btn-resume", ui.Box {
+            w: .Hug
+            h: .Fixed { pt: CONTROL_PT }
+            gap: 6.0
+            align: .Center
+            justify: .Center
+            style: main_st
+        }, |mut v| {
+            let icon = if enabled { state.launch_logos.ghostty_dark } else { state.launch_logos.ghostty_light }
+            if icon is .Some(img_id) {
+                v.image_styled("res-ic", ui.Size { w: 14.0, h: 14.0 }, img_id, ui.StyleId.none())
+            }
+            v.text("res-lbl", "Resume", label_st)
+        })
+        if enabled {
+            v.on_click(Msg.ResumeTab)
+            v.describe_label("Resume in Ghostty")
+        } else {
+            v.describe(ui.DISABLED, why_not)
+        }
+
+        v.rect("res-sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: div_st })
+
+        v.row("btn-resume-menu", ui.Box {
+            w: .Fixed { pt: 24.0 }
+            h: .Fixed { pt: CONTROL_PT }
+            align: .Center
+            justify: .Center
+            style: chev_st
+        }, |mut v| {
+            v.system_symbol("ic", "chevron.down", 12.0, 10.0, 1u8, ui.IconTint.Color { color: icon_ink })
+        })
+        v.on_click(Msg.ToggleResumeMenu)
+        v.describe_label("Open in another app")
     })
-    if enabled {
-        v.on_click(Msg.ResumeTab)
-    } else {
-        v.describe(ui.DISABLED, why_not)
-    }
 }
 
 fn draw_detail_header(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
@@ -103,7 +148,7 @@ fn draw_detail_header(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
         })
 
         v.row("hdr-actions", ui.Box { w: .Hug, h: .Hug, gap: CONTROL_GAP_PT, align: .Center }, |mut v| {
-            draw_resume_button(mut v, session_can_resume(state, s), resume_note(state, s))
+            draw_resume_button(state, mut v, session_can_resume(state, s), resume_note(state, s))
             draw_icon_button(mut v, "btn-info", "info.circle", "Session info", state.drawer_open, Msg.ToggleDrawer)
             draw_icon_button(mut v, "btn-more", "ellipsis", "More actions", state.actions_menu.open, Msg.ToggleActionsMenu)
         })
@@ -497,12 +542,78 @@ priv fn draw_actions_menu(state: AppState, mut v: ui.View<Msg>, s: AgentSession)
     })
 }
 
-// At most one popover shows. The menu wins if both flags are ever set.
+priv fn target_installed(state: AppState, target: OpenTarget) -> bool {
+    match target {
+        OpenTarget.Ghostty => state.ghostty_available,
+        OpenTarget.Cursor => state.cursor_available,
+        OpenTarget.Rex => state.rex_available,
+        OpenTarget.Zed => state.zed_available,
+    }
+}
+
+priv fn draw_resume_menu(state: AppState, mut v: ui.View<Msg>, s: AgentSession) {
+    draw_popover(mut v, "resume-menu", "Open with", RESUME_RIGHT_PT, RESUME_MENU_W_PT, ui.Insets.all(4.0), Msg.CloseResumeMenu, |mut v| {
+        let row_pad = ui.Insets.xy(8.0, 0.0)
+        let row_st = v.style(ui.Style {
+            hover_bg: .Some(tk_control_press())
+            pressed_bg: .Some(tk_outline())
+            radius: RADIUS_ROW_PT
+            pad: row_pad
+        })
+        let row_off_st = v.style(ui.Style { pad: row_pad, opacity: 0.45 })
+        let label_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink()) })
+        let label_off_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+        let keys_st = v.style(ui.Style { font: ty_ui(), color: .Some(tk_ink_3()) })
+        let sep_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
+        let line_st = v.style(ui.Style { bg: .Some(tk_outline()) })
+
+        let targets: [OpenTarget; 4] = [OpenTarget.Ghostty, OpenTarget.Cursor, OpenTarget.Rex, OpenTarget.Zed]
+        for i in 0u64..4u64 {
+            let target = targets[i]
+            let enabled = match target {
+                OpenTarget.Ghostty => session_can_resume(state, s),
+                _ => target_installed(state, target),
+            }
+            if i == 1u64 {
+                v.col("sep-apps", ui.Box { w: .Fill, h: .Hug, style: sep_st }, |mut v| {
+                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                })
+            }
+            v.row_ix(i, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: CONTROL_PT }
+                gap: 9.0
+                align: .Center
+                style: if enabled { row_st } else { row_off_st }
+            }, |mut v| {
+                if state.launch_logos.for_target(target) is .Some(img_id) {
+                    v.image_styled("ic", ui.Size { w: 15.0, h: 15.0 }, img_id, ui.StyleId.none())
+                } else {
+                    v.spacer("ic", .Fixed { pt: 15.0 }, .Fixed { pt: 15.0 })
+                }
+                v.text_box("label", target.label(), .Fill, .Hug, if enabled { label_st } else { label_off_st })
+                if target == OpenTarget.Ghostty {
+                    v.text("keys", "⌘↩", keys_st)
+                }
+            })
+            if enabled {
+                v.on_click(Msg.OpenInTarget { target })
+                v.describe_label("Open in ${target.label()}")
+            } else {
+                v.describe(ui.DISABLED, "${target.label()} not installed")
+            }
+        }
+    })
+}
+
+// At most one popover shows.
 fn draw_header_overlays(state: AppState, mut v: ui.View<Msg>) {
     let .Some(ix) = state.selected_index else { return }
     if ix >= state.sessions.len() { return }
     if state.actions_menu.open {
         draw_actions_menu(state, mut v, state.sessions[ix])
+    } else if state.resume_menu_open {
+        draw_resume_menu(state, mut v, state.sessions[ix])
     } else if state.drawer_open {
         draw_session_info(state, mut v, state.sessions[ix])
     }

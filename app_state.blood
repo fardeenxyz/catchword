@@ -32,6 +32,9 @@ pub enum Msg {
     ToggleToolGroup { id: str, item_ix: u64 }
     ToggleDrawer
     CloseDrawer
+    ToggleResumeMenu
+    CloseResumeMenu
+    OpenInTarget { target: OpenTarget }
     ToggleActionsMenu
     CloseActionsMenu
     PickAction { ix: u32 }
@@ -76,8 +79,10 @@ pub struct AppState {
     pub win_w: f32 = 1440.0
     pub win_h: f32 = 900.0
     pub logos: ProviderLogos = ProviderLogos {}
+    pub launch_logos: LaunchLogos = LaunchLogos {}
     // Overlays (Inspector Drawer hidden by default!)
     pub drawer_open: bool = false
+    pub resume_menu_open: bool = false
     pub actions_menu: ui.kit.MenuState = ui.kit.MenuState.new()
     pub toasts: ui.kit.ToastQueue = ui.kit.ToastQueue.new()
     // Background worker status
@@ -92,6 +97,9 @@ pub struct AppState {
     pub away: bool = false
     pub tz_offset_s: i64 = 0i64
     pub ghostty_available: bool = false
+    pub cursor_available: bool = false
+    pub rex_available: bool = false
+    pub zed_available: bool = false
     pub wake_r_raw: i32 = -1i32
 }
 
@@ -488,12 +496,39 @@ pub fn on(
         Msg.ToggleToolGroup { id, item_ix } => toggle_tool_group(mut s, id, item_ix)
         Msg.ToggleDrawer => {
             s.actions_menu.close()
+            s.resume_menu_open = false
             s.drawer_open = !s.drawer_open
         }
         Msg.CloseDrawer => {
             s.drawer_open = false
         }
+        Msg.ToggleResumeMenu => {
+            s.actions_menu.close()
+            s.drawer_open = false
+            s.resume_menu_open = !s.resume_menu_open
+        }
+        Msg.CloseResumeMenu => {
+            s.resume_menu_open = false
+        }
+        Msg.OpenInTarget { target } => {
+            s.resume_menu_open = false
+            match target {
+                OpenTarget.Ghostty => {
+                    if selected_resume_command(s) is .Some(cmd) {
+                        dispatch_action(ActionCmd.ResumeTab { command: move cmd }, action_sink)
+                    }
+                }
+                _ => {
+                    let folder = ""
+                    if s.selected_index is .Some(ix) && ix < s.sessions.len() {
+                        if s.sessions[ix].working_directory is .Some(dir) { folder = dir.clone() }
+                    }
+                    dispatch_action(ActionCmd.OpenInApp { target, folder: move folder }, action_sink)
+                }
+            }
+        }
         Msg.ToggleActionsMenu => {
+            s.resume_menu_open = false
             s.actions_menu.set_open(!s.actions_menu.open)
         }
         Msg.CloseActionsMenu => {
@@ -564,6 +599,8 @@ pub fn on(
         Msg.Escape => {
             if s.actions_menu.open {
                 s.actions_menu.close()
+            } else if s.resume_menu_open {
+                s.resume_menu_open = false
             } else if s.drawer_open {
                 s.drawer_open = false
             } else if !s.query.is_empty() {

@@ -9,8 +9,15 @@ In old books, the catchword is the word printed at the foot of a page so the rea
 ## Build
 
 ```sh
-packaging/build-app.sh          # builds dist/Catchword.app
+packaging/build-app.sh          # builds ad-hoc signed dist/Catchword.app for local use
 open dist/Catchword.app
+```
+
+For a distributable release (portable Apple Silicon build, hardened Developer ID signing, `.dmg` and SHA-256 checksum):
+
+```sh
+packaging/release.sh
+NOTARY_PROFILE=catchword-notary packaging/release.sh   # also notarize, staple, and assess
 ```
 
 While working on it:
@@ -21,17 +28,16 @@ blood test
 blood build -o catchword && ./catchword
 ```
 
-Needs an Apple Silicon Mac and Blood 0.0.28 or later. Resuming needs Ghostty in `/Applications`.
+Requires macOS 15.0 or later on Apple Silicon (and Blood 0.0.28+ to build from source). Resuming sessions requires Ghostty in `/Applications`.
 
 ## Architecture & Performance
 
-- **Zero-poll event-driven UI (`0.0%` idle CPU):** No polling timers. Four independent worker lanes (`scanner_worker`, `transcript_worker`, `search_worker`, `action_worker`) communicate over `std.sync.Channel` and wake the UI instantaneously via a non-blocking Unix socket pair registered with `Shell.fd`.
-- **Fenwick-tree virtualized lists (`ui.VList` + `v.list`):** Both the session sidebar (1,250+ sessions) and the document-style chat transcript are virtualized with measured height feedback (`VList.measured`), hoisted per-frame styles, indexed keys (`v.col_ix`), and Paint-only hover states.
-- **SQLite WAL catalog + incremental scanning:** Catalog metadata, provider watermarks, index stamps, and FTS5 transcript documents live in `~/Library/Application Support/Catchword/search.sqlite` (`WAL`, `synchronous = NORMAL`, 16 MiB cache, prepared statements). It uses the SQLite that is part of macOS, which keeps the app at about 2 MB.
-  - Startup opens the window immediately and loads the SQLite catalog asynchronously (~18 ms).
-  - Parallel 7-provider incremental scanning (`scope { fork { ... } }`) uses depth-pruned directory walks, bounded head reads (`Fs.read_at`), and `(mtime_ns, size)` / DB+WAL watermark checks — warm refreshes finish in ~17 ms with zero reads on unchanged files.
-- **Instant transcripts & 32-entry LRU cache:** Large JSONL files (including 600 MB+ Claude sessions) use bounded tail reads (`read_file_tail_lines`, ~7 ms), strip injected XML wrapper boilerplate (`<t3_code_instructions>`, `<system-reminder>`, `<environment_context>`, `<user_request>`), group consecutive tool calls into collapsed disclosure bars, and pre-parse markdown headings, bullets, and fenced code blocks off the UI thread.
-- **Sub-millisecond search & O(1) snippets:** Precomputed lowercased haystacks + `Map` index filter 1,250+ sessions in ~0.2 ms per keystroke; debounced FTS5 search + local UTF-8 windowing returns 80 ranked snippets in ~12 ms.
+- **Zero-poll event-driven UI:** No background polling timers. Four worker lanes (`scanner_worker`, `transcript_worker`, `search_worker`, `action_worker`) communicate over `std.sync.Channel` and wake the UI via a non-blocking Unix socket pair registered with `Shell.fd`.
+- **Bounded memory footprint:** Pool width is capped (`BLOOD_THREADS=4`), provider scan concurrency is bounded (`scope(max_concurrency = 2)`), Metal drawables are capped to 2 frames and released after 150 ms idle, and clock redraws pause while the window is hidden.
+- **Virtualized lists (`ui.VList` + `v.list`):** Both the session sidebar and the chat transcript are virtualized with measured height feedback (`VList.measured`), hoisted per-frame styles, indexed keys (`v.col_ix`), and paint-only hover states.
+- **SQLite WAL catalog + streaming incremental scan:** Catalog metadata, provider watermarks, index stamps, and FTS5 transcript documents live in `~/Library/Application Support/Catchword/search.sqlite` (`WAL`, `synchronous = NORMAL`, 2 MiB cache, prepared streaming reads/writes, `sqlite3_db_release_memory`). Uses the SQLite shipped with macOS, keeping the app bundle at ~2.0 MB (1.8 MB binary).
+- **Bounded transcripts:** Large JSONL logs use bounded tail reads (up to 8 MiB widening limit), strip injected XML wrapper boilerplate (`<t3_code_instructions>`, `<system-reminder>`, `<environment_context>`, `<user_request>`), group consecutive tool calls into collapsed disclosure bars, and parse markdown headings, bullets, tables, and fenced code blocks off-frame.
+- **Fast search & snippets:** Debounced FTS5 search streams rows via `Database.each_row` and builds local UTF-8 snippets without materializing full transcript bodies in memory.
 
 ## UI & Shortcuts
 
@@ -46,14 +52,15 @@ Needs an Apple Silicon Mac and Blood 0.0.28 or later. Resuming needs Ghostty in 
 | File | Responsibility |
 | --- | --- |
 | `main.blood` | Window, `Shell.fd` wakeup loop, GPU logo upload, `VList.measured` feedback, 4-worker lifecycle |
-| `models.blood` | Provider enums, `AgentSession`, `SessionDisplay`, `ChatBlock`, `ToolEntry`, `ChatItem`, `TranscriptResult` |
+| `models.blood` | Provider enums, `AgentSession`, `ChatBlock`, `ToolEntry`, `ChatItem`, `TranscriptResult` |
+| `idle_frames.blood` | Metal drawable cap, idle framebuffer release, occlusion check, `Cocoa` FFI |
 | `logos.blood` | The seven vendor SVGs from `assets/logos/`, rendered once and uploaded as textures |
-| `providers.blood` | Parallel incremental 7-provider scanner with bounded head reads & depth-pruned walks |
+| `providers.blood` | Parallel incremental 7-provider scanner (`max_concurrency = 2`) with bounded head reads |
 | `transcripts.blood` | Bounded tail-read parsers, XML stripping, tool-call grouping, markdown/code block structuring |
-| `search.blood` | SQLite WAL v2 catalog/watermarks/stamps/FTS5 store, persistent handles, O(1) snippet windowing |
+| `search.blood` | SQLite WAL catalog/watermarks/stamps/FTS5 store, streaming queries, UTF-8 snippet windowing |
 | `sqlite.blood` | Small layer over the SQLite in macOS; reads other tools' databases without leaving files beside them |
-| `worker.blood` | Event-driven 4-lane workers (`scanner`, `transcript` + 32-entry LRU, `search`, `action`) + wakeup pipe |
-| `app_logic.blood` | Precomputed `SessionDisplay` builders, O(1) ID map, zero-alloc fast filtering |
+| `worker.blood` | Event-driven 4-lane workers (`scanner`, `transcript`, `search`, `action`) + wakeup pipe |
+| `app_logic.blood` | Session filtering, sorting, row formatting, and search snippet helpers |
 | `app_state.blood` | `Msg`, `AppState`, sidebar & chat `VList` management, tool expansion, drawer/menu/toast state |
 | `ui_view.blood` | Root view, keyboard shortcuts, overlay order |
 | `ui_theme.blood` | Colors, type, metrics, logo and icon button |
@@ -64,6 +71,6 @@ Needs an Apple Silicon Mac and Blood 0.0.28 or later. Resuming needs Ghostty in 
 | `ghostty.blood` | Ghostty detection, AppleScript launch, Finder reveal, clipboard copy |
 | `titles.blood` | Session titles: stored names first, then the first thing the person typed |
 | `links.blood` | Which links can be followed, and how |
-| `packaging/` | App icon, `Info.plist` and the bundle script |
+| `packaging/` | App icon, `Info.plist`, local bundle script (`build-app.sh`), and release DMG script (`release.sh`) |
 | `util.blood` | Bounded file I/O, fast UTF-8/text cleaners, XML stripping, non-cloning JSON helpers, timestamps |
 | `logic_tests.blood` | Unit tests across logic, search, SQLite v2, and Ghostty helpers |
