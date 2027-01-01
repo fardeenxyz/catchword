@@ -23,6 +23,65 @@ pub fn OpenTarget.label(t: OpenTarget) -> str {
     }
 }
 
+pub fn OpenTarget.slug(t: OpenTarget) -> str {
+    match t {
+        OpenTarget.Ghostty => "ghostty",
+        OpenTarget.Cursor => "cursor",
+        OpenTarget.Rex => "rex",
+        OpenTarget.Zed => "zed",
+    }
+}
+
+pub fn open_target_from_slug(raw: str) -> OpenTarget {
+    match raw.trim() {
+        "cursor" => OpenTarget.Cursor,
+        "rex" => OpenTarget.Rex,
+        "zed" => OpenTarget.Zed,
+        _ => OpenTarget.Ghostty,
+    }
+}
+
+test "open target slug round-trip" {
+    assert open_target_from_slug(OpenTarget.Ghostty.slug()) == OpenTarget.Ghostty
+    assert open_target_from_slug(OpenTarget.Cursor.slug()) == OpenTarget.Cursor
+    assert open_target_from_slug(OpenTarget.Rex.slug()) == OpenTarget.Rex
+    assert open_target_from_slug(OpenTarget.Zed.slug()) == OpenTarget.Zed
+    assert open_target_from_slug("  cursor\n") == OpenTarget.Cursor
+    assert open_target_from_slug("unknown") == OpenTarget.Ghostty
+}
+
+priv fn open_target_pref_path() -> str needs { std.sys.Env } {
+    let dir = app_support_dir()
+    if dir.is_empty() { return "" }
+    path_join(dir, "open_target")
+}
+
+pub fn load_preferred_target() -> OpenTarget needs { std.sys.Env, std.sys.Fs } {
+    let path = open_target_pref_path()
+    if path.is_empty() { return OpenTarget.Ghostty }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return OpenTarget.Ghostty
+    }
+    open_target_from_slug(text)
+}
+
+pub fn save_preferred_target(target: OpenTarget) needs { std.sys.Env, std.sys.Fs } {
+    let dir = app_support_dir()
+    if dir.is_empty() { return }
+    let slug: str = target.slug()
+    let src: [u8] = slug
+    let buf = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() { buf.push(src[i]) }
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path_join(dir, "open_target"), buf)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
 pub fn OpenTarget.bundle_id(t: OpenTarget) -> str {
     match t {
         OpenTarget.Ghostty => "com.mitchellh.ghostty",

@@ -87,6 +87,7 @@ pub fn main() -> u8 {
         let cursor_ok = cursor_installed()
         let rex_ok = rex_installed()
         let zed_ok = zed_installed()
+        let preferred_target = load_preferred_target()
 
         let state = AppState {
             now_ns,
@@ -95,6 +96,7 @@ pub fn main() -> u8 {
             cursor_available: cursor_ok,
             rex_available: rex_ok,
             zed_available: zed_ok,
+            preferred_target,
             wake_r_raw,
         }
 

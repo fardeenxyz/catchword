@@ -39,7 +39,22 @@ priv fn session_can_resume(state: AppState, s: AgentSession) -> bool {
     s.resume_command is .Some(_) && state.ghostty_available
 }
 
+priv fn primary_target_enabled(state: AppState, s: AgentSession) -> bool {
+    match state.preferred_target {
+        OpenTarget.Ghostty => session_can_resume(state, s),
+        target => target_installed(state, target),
+    }
+}
+
+priv fn primary_target_note(state: AppState, s: AgentSession) -> str {
+    match state.preferred_target {
+        OpenTarget.Ghostty => resume_note(state, s),
+        target => "${target.label()} not installed",
+    }
+}
+
 priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, why_not: str) {
+    let target = state.preferred_target
     let wrap_st = v.style(ui.Style {
         bg: .Some(if enabled { tk_primary() } else { tk_raised() })
         radius: RADIUS_ROW_PT
@@ -69,6 +84,7 @@ priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, 
         color: .Some(if enabled { tk_primary_ink() } else { tk_ink_3() })
     })
     let icon_ink = if enabled { tk_primary_ink() } else { tk_ink_3() }
+    let btn_label = if target == OpenTarget.Ghostty { "Resume" } else { "Open" }
 
     v.row("btn-resume-split", ui.Box {
         w: .Hug
@@ -85,15 +101,15 @@ priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, 
             justify: .Center
             style: main_st
         }, |mut v| {
-            let icon = if enabled { state.launch_logos.ghostty_dark } else { state.launch_logos.ghostty_light }
+            let icon = if enabled { state.launch_logos.for_target_dark(target) } else { state.launch_logos.for_target(target) }
             if icon is .Some(img_id) {
                 v.image_styled("res-ic", ui.Size { w: 14.0, h: 14.0 }, img_id, ui.StyleId.none())
             }
-            v.text("res-lbl", "Resume", label_st)
+            v.text("res-lbl", btn_label, label_st)
         })
         if enabled {
-            v.on_click(Msg.ResumeTab)
-            v.describe_label("Resume in Ghostty")
+            v.on_click(Msg.ResumePrimary)
+            v.describe_label("${btn_label} in ${target.label()}")
         } else {
             v.describe(ui.DISABLED, why_not)
         }
@@ -148,7 +164,7 @@ fn draw_detail_header(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
         })
 
         v.row("hdr-actions", ui.Box { w: .Hug, h: .Hug, gap: CONTROL_GAP_PT, align: .Center }, |mut v| {
-            draw_resume_button(state, mut v, session_can_resume(state, s), resume_note(state, s))
+            draw_resume_button(state, mut v, primary_target_enabled(state, s), primary_target_note(state, s))
             draw_icon_button(mut v, "btn-info", "info.circle", "Session info", state.drawer_open, Msg.ToggleDrawer)
             draw_icon_button(mut v, "btn-more", "ellipsis", "More actions", state.actions_menu.open, Msg.ToggleActionsMenu)
         })
@@ -592,7 +608,9 @@ priv fn draw_resume_menu(state: AppState, mut v: ui.View<Msg>, s: AgentSession) 
                     v.spacer("ic", .Fixed { pt: 15.0 }, .Fixed { pt: 15.0 })
                 }
                 v.text_box("label", target.label(), .Fill, .Hug, if enabled { label_st } else { label_off_st })
-                if target == OpenTarget.Ghostty {
+                if target == state.preferred_target {
+                    v.system_symbol("check", "checkmark", 11.0, 11.0, 1u8, ui.IconTint.Color { color: tk_ink_2() })
+                } else if target == OpenTarget.Ghostty {
                     v.text("keys", "⌘↩", keys_st)
                 }
             })

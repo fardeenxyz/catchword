@@ -36,6 +36,7 @@ pub enum ActionCmd {
     ResumeTab { command: str }
     ResumeWindow { command: str }
     OpenInApp { target: OpenTarget, folder: str }
+    SavePreferredTarget { target: OpenTarget }
     RevealSource { path: str }
     CopyText { text: str, label: str }
     OpenLink { target: str, folder: str }
@@ -607,6 +608,9 @@ pub fn action_worker(
                     .Ok(()) => (),
                     .Err(e) => { err = .Some(e) }
                 }
+            }
+            ActionCmd.SavePreferredTarget { target } => {
+                save_preferred_target(target)
             }
             ActionCmd.RevealSource { path } => {
                 match reveal_in_finder(path) {

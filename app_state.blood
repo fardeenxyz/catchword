@@ -34,6 +34,7 @@ pub enum Msg {
     CloseDrawer
     ToggleResumeMenu
     CloseResumeMenu
+    ResumePrimary
     OpenInTarget { target: OpenTarget }
     ToggleActionsMenu
     CloseActionsMenu
@@ -100,6 +101,7 @@ pub struct AppState {
     pub cursor_available: bool = false
     pub rex_available: bool = false
     pub zed_available: bool = false
+    pub preferred_target: OpenTarget = OpenTarget.Ghostty
     pub wake_r_raw: i32 = -1i32
 }
 
@@ -315,6 +317,27 @@ priv fn handle_catalog_loaded(
     }
 }
 
+priv fn dispatch_open_target(
+    s: AppState,
+    target: OpenTarget,
+    action_sink: std.sync.Sink<ActionCmd>,
+) {
+    match target {
+        OpenTarget.Ghostty => {
+            if selected_resume_command(s) is .Some(cmd) {
+                dispatch_action(ActionCmd.ResumeTab { command: move cmd }, action_sink)
+            }
+        }
+        _ => {
+            let folder = ""
+            if s.selected_index is .Some(ix) && ix < s.sessions.len() {
+                if s.sessions[ix].working_directory is .Some(dir) { folder = dir.clone() }
+            }
+            dispatch_action(ActionCmd.OpenInApp { target, folder: move folder }, action_sink)
+        }
+    }
+}
+
 priv fn dispatch_action(
     move cmd: ActionCmd,
     action_sink: std.sync.Sink<ActionCmd>,
@@ -510,22 +533,15 @@ pub fn on(
         Msg.CloseResumeMenu => {
             s.resume_menu_open = false
         }
+        Msg.ResumePrimary => {
+            s.resume_menu_open = false
+            dispatch_open_target(s, s.preferred_target, action_sink)
+        }
         Msg.OpenInTarget { target } => {
             s.resume_menu_open = false
-            match target {
-                OpenTarget.Ghostty => {
-                    if selected_resume_command(s) is .Some(cmd) {
-                        dispatch_action(ActionCmd.ResumeTab { command: move cmd }, action_sink)
-                    }
-                }
-                _ => {
-                    let folder = ""
-                    if s.selected_index is .Some(ix) && ix < s.sessions.len() {
-                        if s.sessions[ix].working_directory is .Some(dir) { folder = dir.clone() }
-                    }
-                    dispatch_action(ActionCmd.OpenInApp { target, folder: move folder }, action_sink)
-                }
-            }
+            s.preferred_target = target
+            dispatch_action(ActionCmd.SavePreferredTarget { target }, action_sink)
+            dispatch_open_target(s, target, action_sink)
         }
         Msg.ToggleActionsMenu => {
             s.resume_menu_open = false
