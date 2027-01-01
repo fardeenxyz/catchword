@@ -1,0 +1,100 @@
+namespace catchword
+
+// Manual, lightweight update check using macOS's built-in /usr/bin/curl.
+// Follows the GitHub /releases/latest redirect without hitting the JSON API
+// or bundling an HTTP/TLS stack.
+
+pub const APP_VERSION: str = "0.1.4"
+pub const RELEASES_LATEST_URL: str = "https://github.com/fardeenxyz/catchword/releases/latest"
+pub const RELEASES_TAG_PREFIX: str = "https://github.com/fardeenxyz/catchword/releases/tag/v"
+
+pub enum UpdateStatus {
+    Idle
+    Checking
+    UpToDate
+    Available { version: str, url: str }
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let bs: [u8] = s
+    let val = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn parse_semver_triple(raw: str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim()
+    let parts = s.split(".")
+    if parts.len() != 3u64 { return .None }
+    let .Some(major) = parse_u64_ascii(parts[0]) else { return .None }
+    let .Some(minor) = parse_u64_ascii(parts[1]) else { return .None }
+    let .Some(patch) = parse_u64_ascii(parts[2]) else { return .None }
+    .Some((major, minor, patch))
+}
+
+pub fn parse_latest_tag_url(redirect_url: str) -> Option<str> {
+    let url = redirect_url.trim()
+    if !url.starts_with(RELEASES_TAG_PREFIX) { return .None }
+    let ver = url[RELEASES_TAG_PREFIX.len()..url.len()]
+    let _ = parse_semver_triple(ver)?
+    .Some(ver.clone())
+}
+
+pub fn is_newer_version(latest: str, current: str) -> bool {
+    let .Some((lm, ln, lp)) = parse_semver_triple(latest) else { return false }
+    let .Some((cm, cn, cp)) = parse_semver_triple(current) else { return false }
+    if lm != cm { return lm > cm }
+    if ln != cn { return ln > cn }
+    lp > cp
+}
+
+pub fn check_for_updates() -> Result<Option<str>, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    std.sys.arg(mut cmd, "-sSI")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "5")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{redirect_url}")
+    std.sys.arg(mut cmd, RELEASES_LATEST_URL)
+
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => return .Err("Couldn't check for updates."),
+    }
+    let .Some(latest) = parse_latest_tag_url(out.stdout) else {
+        return .Err("Couldn't check for updates.")
+    }
+    if is_newer_version(latest, APP_VERSION) {
+        .Ok(.Some(move latest))
+    } else {
+        .Ok(.None)
+    }
+}
+
+test "parse_latest_tag_url accepts valid GitHub release redirect" {
+    assert parse_latest_tag_url("https://github.com/fardeenxyz/catchword/releases/tag/v0.1.4\n") == .Some("0.1.4")
+    assert parse_latest_tag_url("https://github.com/fardeenxyz/catchword/releases/tag/v1.12.3") == .Some("1.12.3")
+    assert parse_latest_tag_url("https://evil.example/fardeenxyz/catchword/releases/tag/v9.9.9") is .None
+    assert parse_latest_tag_url("https://github.com/fardeenxyz/catchword/releases/tag/latest") is .None
+    assert parse_latest_tag_url("https://github.com/fardeenxyz/catchword/releases/tag/v0.1") is .None
+    assert parse_latest_tag_url("") is .None
+}
+
+test "is_newer_version compares semver numerically" {
+    assert is_newer_version("0.1.10", "0.1.9")
+    assert is_newer_version("0.2.0", "0.1.99")
+    assert is_newer_version("1.0.0", "0.99.99")
+    assert !is_newer_version("0.1.4", "0.1.4")
+    assert !is_newer_version("0.1.3", "0.1.4")
+    assert !is_newer_version("0.1.9", "0.1.10")
+}

@@ -46,6 +46,8 @@ pub enum Msg {
     CopyText { text: str, label: str }
     RevealSource
     OpenLink { target: str }
+    CheckForUpdates
+    OpenUpdateDownload
     DismissToast { id: u64 }
     Escape
 }
@@ -102,6 +104,7 @@ pub struct AppState {
     pub rex_available: bool = false
     pub zed_available: bool = false
     pub preferred_target: OpenTarget = OpenTarget.Ghostty
+    pub update_status: UpdateStatus = UpdateStatus.Idle
     pub wake_r_raw: i32 = -1i32
 }
 
@@ -393,6 +396,20 @@ priv fn drain_worker_events(
                     let _ = s.toasts.push(ui.kit.ToastTone.Success, move msg, "", 3000u32, true)
                 }
             }
+            WorkerEvent.UpdateChecked { latest, error } => {
+                if error is .Some(msg) {
+                    s.update_status = UpdateStatus.Idle
+                    let _ = s.toasts.push(ui.kit.ToastTone.Error, "Update check failed", move msg, 4000u32, true)
+                } else if latest is .Some(ver) {
+                    let url = "${RELEASES_TAG_PREFIX}${ver}"
+                    let title = "Catchword v${ver} is available"
+                    s.update_status = UpdateStatus.Available { version: move ver, url: move url }
+                    let _ = s.toasts.push(ui.kit.ToastTone.Info, move title, "Click Download at the bottom of the sidebar.", 5000u32, true)
+                } else {
+                    s.update_status = UpdateStatus.UpToDate
+                    let _ = s.toasts.push(ui.kit.ToastTone.Success, "You're up to date", "Catchword v${APP_VERSION} is the latest release.", 3000u32, true)
+                }
+            }
         }
     }
 }
@@ -607,6 +624,19 @@ pub fn on(
                 if s.sessions[ix].working_directory is .Some(dir) { folder = dir.clone() }
             }
             dispatch_action(ActionCmd.OpenLink { target: move target, folder: move folder }, action_sink)
+        }
+        Msg.CheckForUpdates => {
+            if !(s.update_status is UpdateStatus.Checking) {
+                s.update_status = UpdateStatus.Checking
+                dispatch_action(ActionCmd.CheckForUpdates, action_sink)
+            }
+        }
+        Msg.OpenUpdateDownload => {
+            let url = match s.update_status {
+                UpdateStatus.Available { version: _, url } => url.clone(),
+                _ => RELEASES_LATEST_URL.clone(),
+            }
+            dispatch_action(ActionCmd.OpenLink { target: move url, folder: "" }, action_sink)
         }
         Msg.DismissToast { id } => {
             let _ = s.toasts.dismiss(id)

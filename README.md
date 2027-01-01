@@ -10,7 +10,7 @@ In old books, the catchword is the word printed at the foot of a page so the rea
 
 Signed and notarized Apple Silicon DMGs (macOS 15.0+) are published on [Releases](https://github.com/fardeenxyz/catchword/releases/latest) (landing page: [fardeenxyz.github.io/catchword](https://fardeenxyz.github.io/catchword/)).
 
-Catchword reads local agent session files directly and stores a searchable copy in `~/Library/Application Support/Catchword/search.sqlite`. It makes no network requests.
+Catchword reads local agent session files directly and stores a searchable copy in `~/Library/Application Support/Catchword/search.sqlite`. Your sessions never leave your Mac. Catchword connects to the internet only when you click **Check for updates**, which asks GitHub for the latest version number.
 
 ## Build
 

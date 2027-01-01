@@ -20,6 +20,12 @@ if [ -z "$SIGN_IDENTITY" ]; then
 fi
 
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" packaging/Info.plist)
+pkg_version=$(sed -n 's/^[[:space:]]*version: "\([^"]*\)"/\1/p' package.blood | head -n 1)
+app_version=$(sed -n 's/^pub const APP_VERSION: str = "\([^"]*\)"/\1/p' updates.blood | head -n 1)
+if [ "$version" != "$pkg_version" ] || [ "$version" != "$app_version" ]; then
+    echo "error: version mismatch (Info.plist=$version, package.blood=$pkg_version, updates.blood=$app_version)" >&2
+    exit 1
+fi
 app="dist/Catchword.app"
 dmg="dist/Catchword-${version}-arm64.dmg"
 stage="dist/dmg-stage"

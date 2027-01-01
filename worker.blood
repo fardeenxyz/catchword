@@ -40,6 +40,7 @@ pub enum ActionCmd {
     RevealSource { path: str }
     CopyText { text: str, label: str }
     OpenLink { target: str, folder: str }
+    CheckForUpdates
 }
 
 pub enum WorkerEvent {
@@ -62,6 +63,10 @@ pub enum WorkerEvent {
     ActionDone {
         ok: Option<str>
         err: Option<str>
+    }
+    UpdateChecked {
+        latest: Option<str>
+        error: Option<str>
     }
 }
 
@@ -611,6 +616,18 @@ pub fn action_worker(
             }
             ActionCmd.SavePreferredTarget { target } => {
                 save_preferred_target(target)
+            }
+            ActionCmd.CheckForUpdates => {
+                match check_for_updates() {
+                    .Ok(latest) => {
+                        emit_event(ev_sink, wake_w, WorkerEvent.UpdateChecked { latest: move latest, error: .None })
+                        continue
+                    }
+                    .Err(e) => {
+                        emit_event(ev_sink, wake_w, WorkerEvent.UpdateChecked { latest: .None, error: .Some(move e) })
+                        continue
+                    }
+                }
             }
             ActionCmd.RevealSource { path } => {
                 match reveal_in_finder(path) {

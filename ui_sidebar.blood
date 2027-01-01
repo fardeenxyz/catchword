@@ -535,11 +535,56 @@ priv fn draw_empty_list(state: AppState, searching: bool, mut v: ui.View<Msg>) {
 priv fn sidebar_notice(state: AppState, searching: bool) -> str {
     if searching && state.indexed_done < state.indexed_total {
         "Still indexing. Results may be incomplete."
-    } else if !state.ghostty_available {
-        "Install Ghostty to resume sessions."
+    } else if !state.ghostty_available && !state.rex_available {
+        "Install Ghostty or Rex to resume sessions."
     } else {
         ""
     }
+}
+
+priv fn draw_sidebar_update_footer(state: AppState, mut v: ui.View<Msg>) {
+    let edge_st = v.style(ui.Style { bg: .Some(tk_hairline()) })
+    let ver_st = v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()) })
+    let link_st = v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_2()) })
+    let avail_st = v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink()) })
+    let btn_st = v.style(ui.Style {
+        hover_bg: .Some(tk_hover())
+        pressed_bg: .Some(tk_selected())
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+
+    v.rect("upd-edge", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: edge_st })
+    v.row("upd-footer", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 30.0 }
+        gap: 6.0
+        align: .Center
+        pad: ui.Insets.xy(SIDE_PAD_PT + 2.0, 0.0)
+    }, |mut v| {
+        match state.update_status {
+            UpdateStatus.Available { version, url: _ } => {
+                v.text_box("upd-ver", "v${version} available", .Fill, .Hug, avail_st)
+                v.row("upd-dl", ui.Box { w: .Hug, h: .Hug, align: .Center, style: btn_st }, |mut v| {
+                    v.text("lbl", "Download", avail_st)
+                })
+                v.on_click(Msg.OpenUpdateDownload)
+                v.describe_label("Download Catchword v${version}")
+            }
+            UpdateStatus.Checking => {
+                v.text_box("upd-ver", "v${APP_VERSION}", .Fill, .Hug, ver_st)
+                v.text("upd-busy", "Checking…", ver_st)
+            }
+            _ => {
+                v.text_box("upd-ver", "v${APP_VERSION}", .Fill, .Hug, ver_st)
+                v.row("upd-chk", ui.Box { w: .Hug, h: .Hug, align: .Center, style: btn_st }, |mut v| {
+                    v.text("lbl", "Check for updates", link_st)
+                })
+                v.on_click(Msg.CheckForUpdates)
+                v.describe_label("Check for updates")
+            }
+        }
+    })
 }
 
 fn draw_sidebar(state: AppState, mut v: ui.View<Msg>) {
@@ -580,5 +625,6 @@ fn draw_sidebar(state: AppState, mut v: ui.View<Msg>) {
             v.rect("notice-edge", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: edge_st })
             v.text_box("notice", notice, .Fill, .Fixed { pt: NOTICE_H_PT }, note_st)
         }
+        draw_sidebar_update_footer(state, mut v)
     })
 }
