@@ -112,7 +112,7 @@ priv fn open_search_writer_at(path: str) -> Option<Database> needs { Sqlite } {
         db.wait_up_to(SEARCH_BUSY_TIMEOUT_MS)
         db.exec("PRAGMA journal_mode = WAL;")?
         db.exec("PRAGMA synchronous = NORMAL;")?
-        db.exec("PRAGMA cache_size = -16384;")?
+        db.exec("PRAGMA cache_size = -2048;")?
         search_ensure_schema(mut db)?
         Option<Database>.Some(move db)
     } catch {
@@ -125,7 +125,7 @@ priv fn open_search_reader_at(path: str) -> Option<Database> needs { std.sys.Fs,
         let db = Database.open(path)?
         errdefer Database.close(move db)
         db.wait_up_to(SEARCH_BUSY_TIMEOUT_MS)
-        db.exec("PRAGMA cache_size = -16384;")?
+        db.exec("PRAGMA cache_size = -2048;")?
         Option<Database>.Some(move db)
     } catch {
         _ => .None
@@ -170,74 +170,72 @@ priv fn load_catalog_rows_from_db(mut db: Database) -> CatalogLoadResult needs {
     let sessions = Vec.new<AgentSession>()
     let watermarks = Map.new<str, FileStamp>()
     let _ = try {
-        let rs = db.query("SELECT id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size FROM catalog_sessions ORDER BY last_updated_ns DESC")?
-        let rows = rs.len()
-        if rows > 0u64 {
-            sessions = Vec.with_capacity<AgentSession>(rows)
-        }
-        for r in 0..rows {
-            let raw_provider = rs.text(r, 1u64) ?? ""
-            let provider = match AgentProvider.from_raw(raw_provider) {
-                .Some(p) => p,
-                .None => continue,
+        db.each_row(
+            "SELECT id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size FROM catalog_sessions ORDER BY last_updated_ns DESC",
+            [],
+        ) { move row =>
+            let raw_provider = row.text(0u64, 1u64) ?? ""
+            match AgentProvider.from_raw(raw_provider) {
+                .Some(provider) => {
+                    let session_id = row.text(0u64, 2u64) ?? ""
+                    if !session_id.is_empty() {
+                        let source_path = row.text(0u64, 5u64) ?? ""
+                        let stored_id = row.text(0u64, 0u64) ?? ""
+                        let id = if stored_id.is_empty() {
+                            make_session_id(provider, session_id, source_path)
+                        } else {
+                            stored_id
+                        }
+                        let title = row.text(0u64, 3u64) ?? ""
+                        let working_directory = row.text(0u64, 4u64)
+                        let last_updated: Option<std.time.Timestamp> = match row.int(0u64, 6u64) {
+                            .Some(ns) => .Some(std.time.Timestamp { ns }),
+                            .None => .None,
+                        }
+                        let message_count = row.int(0u64, 7u64)
+                        let model = row.text(0u64, 8u64)
+                        let detail = row.text(0u64, 9u64)
+                        let resume_command = row.text(0u64, 10u64)
+                        let resume_mode = ResumeMode.from_raw(row.text(0u64, 11u64) ?? "direct")
+                        let source_mtime_ns = row.int(0u64, 12u64) ?? 0i64
+                        let raw_size = row.int(0u64, 13u64) ?? 0i64
+                        let source_size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+                        sessions.push(AgentSession {
+                            id,
+                            provider,
+                            session_id,
+                            title,
+                            working_directory,
+                            source_path,
+                            last_updated,
+                            message_count,
+                            model,
+                            detail,
+                            resume_command,
+                            resume_mode,
+                            source_mtime_ns,
+                            source_size,
+                        })
+                    }
+                }
+                .None => ()
             }
-            let session_id = rs.text(r, 2u64) ?? ""
-            if session_id.is_empty() { continue }
-            let source_path = rs.text(r, 5u64) ?? ""
-            let stored_id = rs.text(r, 0u64) ?? ""
-            let id = if stored_id.is_empty() {
-                make_session_id(provider, session_id, source_path)
-            } else {
-                stored_id
-            }
-            let title = rs.text(r, 3u64) ?? ""
-            let working_directory = rs.text(r, 4u64)
-            let last_updated: Option<std.time.Timestamp> = match rs.int(r, 6u64) {
-                .Some(ns) => .Some(std.time.Timestamp { ns }),
-                .None => .None,
-            }
-            let message_count = rs.int(r, 7u64)
-            let model = rs.text(r, 8u64)
-            let detail = rs.text(r, 9u64)
-            let resume_command = rs.text(r, 10u64)
-            let resume_mode = ResumeMode.from_raw(rs.text(r, 11u64) ?? "direct")
-            let source_mtime_ns = rs.int(r, 12u64) ?? 0i64
-            let raw_size = rs.int(r, 13u64) ?? 0i64
-            let source_size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
-            sessions.push(AgentSession {
-                id,
-                provider,
-                session_id,
-                title,
-                working_directory,
-                source_path,
-                last_updated,
-                message_count,
-                model,
-                detail,
-                resume_command,
-                resume_mode,
-                source_mtime_ns,
-                source_size,
-            })
-        }
+            true
+        }?
     } catch {
         _ => ()
     }
     let _ = try {
-        let wms = db.query("SELECT key, mtime_ns, size FROM provider_watermarks")?
-        let rows = wms.len()
-        if rows > 0u64 {
-            watermarks = Map.with_capacity<str, FileStamp>(rows)
-        }
-        for r in 0..rows {
-            let key = wms.text(r, 0u64) ?? ""
-            if key.is_empty() { continue }
-            let mtime_ns = wms.int(r, 1u64) ?? 0i64
-            let raw_size = wms.int(r, 2u64) ?? 0i64
-            let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
-            watermarks.insert(key, FileStamp { mtime_ns, size })
-        }
+        db.each_row("SELECT key, mtime_ns, size FROM provider_watermarks", []) { move row =>
+            let key = row.text(0u64, 0u64) ?? ""
+            if !key.is_empty() {
+                let mtime_ns = row.int(0u64, 1u64) ?? 0i64
+                let raw_size = row.int(0u64, 2u64) ?? 0i64
+                let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+                watermarks.insert(key, FileStamp { mtime_ns, size })
+            }
+            true
+        }?
     } catch {
         _ => ()
     }
@@ -255,34 +253,40 @@ pub fn load_catalog_from_db(mut db: Database) -> CatalogLoadResult needs { std.s
 }
 
 priv fn save_catalog_rows(mut db: Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { Sqlite } fails { SqlError } {
-    let rows = Vec.with_capacity<Vec<SqlValue>>(sessions.len())
-    for s in sessions {
-        rows.push([
-            SqlValue.text(s.id),
-            SqlValue.text(s.provider.raw_value()),
-            SqlValue.text(s.session_id),
-            SqlValue.text(s.title),
-            owned_opt_text(s.working_directory),
-            SqlValue.text(s.source_path),
-            owned_opt_ts_ns(s.last_updated),
-            owned_opt_i64(s.message_count),
-            owned_opt_text(s.model),
-            owned_opt_text(s.detail),
-            owned_opt_text(s.resume_command),
-            SqlValue.text(s.resume_mode.raw_value()),
-            SqlValue.Int(s.source_mtime_ns),
-            SqlValue.Int(s.source_size.to_i64()),
-        ])
-    }
     db.exec("DELETE FROM catalog_sessions")?
-    db.exec_each("INSERT OR REPLACE INTO catalog_sessions(id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", rows.view_of())?
-
-    let marks = Vec.with_capacity<Vec<SqlValue>>(watermarks.len())
-    for (key, stamp) in watermarks.entries() {
-        marks.push([SqlValue.text(key), SqlValue.Int(stamp.mtime_ns), SqlValue.Int(stamp.size.to_i64())])
+    if sessions.len() > 0u64 {
+        let st = db.prepare_statement("INSERT OR REPLACE INTO catalog_sessions(id, provider, session_id, title, working_directory, source_path, last_updated_ns, message_count, model, detail, resume_command, resume_mode, source_mtime_ns, source_size) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)")?
+        defer Statement.close(move st)
+        for s in sessions {
+            let row: Vec<SqlValue> = [
+                SqlValue.text(s.id),
+                SqlValue.text(s.provider.raw_value()),
+                SqlValue.text(s.session_id),
+                SqlValue.text(s.title),
+                owned_opt_text(s.working_directory),
+                SqlValue.text(s.source_path),
+                owned_opt_ts_ns(s.last_updated),
+                owned_opt_i64(s.message_count),
+                owned_opt_text(s.model),
+                owned_opt_text(s.detail),
+                owned_opt_text(s.resume_command),
+                SqlValue.text(s.resume_mode.raw_value()),
+                SqlValue.Int(s.source_mtime_ns),
+                SqlValue.Int(s.source_size.to_i64()),
+            ]
+            st.run(row.view_of())?
+        }
     }
+
     db.exec("DELETE FROM provider_watermarks")?
-    db.exec_each("INSERT OR REPLACE INTO provider_watermarks(key, mtime_ns, size) VALUES(?1, ?2, ?3)", marks.view_of())?
+    if watermarks.len() > 0u64 {
+        let mst = db.prepare_statement("INSERT OR REPLACE INTO provider_watermarks(key, mtime_ns, size) VALUES(?1, ?2, ?3)")?
+        defer Statement.close(move mst)
+        for (key, stamp) in watermarks.entries() {
+            let row: Vec<SqlValue> = [SqlValue.text(key), SqlValue.Int(stamp.mtime_ns), SqlValue.Int(stamp.size.to_i64())]
+            mst.run(row.view_of())?
+        }
+    }
 }
 
 pub fn save_catalog_to_db(mut db: Database, sessions: [AgentSession], watermarks: Map<str, FileStamp>) needs { Sqlite } {
@@ -292,6 +296,7 @@ pub fn save_catalog_to_db(mut db: Database, sessions: [AgentSession], watermarks
     } catch {
         _ => ()
     }
+    db.shrink_memory()
 }
 
 // ---------------------------------------------------------------------------
@@ -479,14 +484,17 @@ pub fn search_document_from_transcript(s: AgentSession, result: TranscriptResult
 // because someone may have said something in it.
 pub fn without_empty_sessions(mut db: Database, sessions: [AgentSession]) -> Vec<AgentSession> needs { Sqlite } {
     let empty = Map.new<str, FileStamp>()
-    if (try db.query("SELECT session_id, mtime_ns, size FROM empty_sessions")) is .Ok(rows) {
-        for r in 0u64..rows.len() {
-            let size = rows.int(r, 2u64) ?? 0i64
-            empty.insert(rows.text(r, 0u64) ?? "", FileStamp {
-                mtime_ns: rows.int(r, 1u64) ?? 0i64
+    let _ = try {
+        db.each_row("SELECT session_id, mtime_ns, size FROM empty_sessions", []) { move row =>
+            let size = row.int(0u64, 2u64) ?? 0i64
+            empty.insert(row.text(0u64, 0u64) ?? "", FileStamp {
+                mtime_ns: row.int(0u64, 1u64) ?? 0i64
                 size: if size > 0i64 { size.to_u64() } else { 0u64 }
             })
-        }
+            true
+        }?
+    } catch {
+        _ => ()
     }
     let out = Vec.with_capacity<AgentSession>(sessions.len())
     for s in sessions {
@@ -506,35 +514,28 @@ pub fn without_empty_sessions(mut db: Database, sessions: [AgentSession]) -> Vec
 pub fn indexed_stamps_from_db(mut db: Database) -> Map<str, FileStamp> needs { Sqlite } {
     let stamps = Map.new<str, FileStamp>()
     let _ = try {
-        let rs = db.query("SELECT session_id, mtime_ns, size FROM session_index_stamps")?
-        let rows = rs.len()
-        if rows > 0u64 {
-            stamps = Map.with_capacity<str, FileStamp>(rows)
-        }
-        for r in 0..rows {
-            let sid = rs.text(r, 0u64) ?? ""
-            if sid.is_empty() { continue }
-            let mtime_ns = rs.int(r, 1u64) ?? 0i64
-            let raw_size = rs.int(r, 2u64) ?? 0i64
-            let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
-            stamps.insert(sid, FileStamp { mtime_ns, size })
-        }
+        db.each_row("SELECT session_id, mtime_ns, size FROM session_index_stamps", []) { move row =>
+            let sid = row.text(0u64, 0u64) ?? ""
+            if !sid.is_empty() {
+                let mtime_ns = row.int(0u64, 1u64) ?? 0i64
+                let raw_size = row.int(0u64, 2u64) ?? 0i64
+                let size = if raw_size > 0i64 { raw_size.to_u64() } else { 0u64 }
+                stamps.insert(sid, FileStamp { mtime_ns, size })
+            }
+            true
+        }?
     } catch {
         _ => ()
     }
     if stamps.is_empty() {
         let _ = try {
-            let rs = db.query("SELECT session_id FROM session_search_documents")?
-            let rows = rs.len()
-            if rows > 0u64 {
-                stamps = Map.with_capacity<str, FileStamp>(rows)
-            }
-            for r in 0..rows {
-                let sid = rs.text(r, 0u64) ?? ""
+            db.each_row("SELECT session_id FROM session_search_documents", []) { move row =>
+                let sid = row.text(0u64, 0u64) ?? ""
                 if !sid.is_empty() {
                     stamps.insert(sid, FileStamp { mtime_ns: -1i64, size: 0u64 })
                 }
-            }
+                true
+            }?
         } catch {
             _ => ()
         }
@@ -543,24 +544,28 @@ pub fn indexed_stamps_from_db(mut db: Database) -> Map<str, FileStamp> needs { S
 }
 
 priv fn upsert_rows(mut db: Database, docs: [SearchDocument]) needs { Sqlite } fails { SqlError } {
-    let ids = Vec.with_capacity<Vec<SqlValue>>(docs.len())
-    let rows = Vec.with_capacity<Vec<SqlValue>>(docs.len())
-    let stamps = Vec.with_capacity<Vec<SqlValue>>(docs.len())
-    let empty = Vec.new<Vec<SqlValue>>()
     // A batch can hold a session twice; the later one counts. They are told apart here because
     // replacing a row does not run the trigger that takes the old text out of the search index.
     let latest = Map.new<str, u64>()
     for i in 0u64..docs.len() { latest.insert(docs[i].session_id.clone(), i) }
+
+    let del_doc = db.prepare_statement("DELETE FROM session_search_documents WHERE session_id = ?1")?
+    defer Statement.close(move del_doc)
+    let ins_doc = db.prepare_statement("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
+    defer Statement.close(move ins_doc)
+    let ins_stamp = db.prepare_statement("INSERT OR REPLACE INTO session_index_stamps(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)")?
+    defer Statement.close(move ins_stamp)
+    let del_empty = db.prepare_statement("DELETE FROM empty_sessions WHERE session_id = ?1")?
+    defer Statement.close(move del_empty)
+    let ins_empty = db.prepare_statement("INSERT OR REPLACE INTO empty_sessions(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)")?
+    defer Statement.close(move ins_empty)
+
     for i in 0u64..docs.len() {
         let doc = docs[i]
         if latest.lookup(doc.session_id) != .Some(i) { continue }
-        let stamp: Vec<SqlValue> = [
-            SqlValue.text(doc.session_id),
-            SqlValue.Int(doc.source_mtime_ns),
-            SqlValue.Int(doc.source_size.to_i64()),
-        ]
-        ids.push([SqlValue.text(doc.session_id)])
-        rows.push([
+        let id_row: Vec<SqlValue> = [SqlValue.text(doc.session_id)]
+        del_doc.run(id_row.view_of())?
+        let doc_row: Vec<SqlValue> = [
             SqlValue.text(doc.session_id),
             SqlValue.text(doc.provider),
             SqlValue.text(doc.title),
@@ -569,15 +574,19 @@ priv fn upsert_rows(mut db: Database, docs: [SearchDocument]) needs { Sqlite } f
             SqlValue.Real(doc.last_updated),
             SqlValue.Int(doc.message_count),
             SqlValue.text(doc.body),
-        ])
-        if doc.nothing_said { empty.push(stamp.clone()) }
-        stamps.push(stamp)
+        ]
+        ins_doc.run(doc_row.view_of())?
+        let stamp_row: Vec<SqlValue> = [
+            SqlValue.text(doc.session_id),
+            SqlValue.Int(doc.source_mtime_ns),
+            SqlValue.Int(doc.source_size.to_i64()),
+        ]
+        ins_stamp.run(stamp_row.view_of())?
+        del_empty.run(id_row.view_of())?
+        if doc.nothing_said {
+            ins_empty.run(stamp_row.view_of())?
+        }
     }
-    db.exec_each("DELETE FROM session_search_documents WHERE session_id = ?1", ids.view_of())?
-    db.exec_each("INSERT INTO session_search_documents(session_id, provider, title, source_path, working_directory, last_updated, message_count, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", rows.view_of())?
-    db.exec_each("INSERT OR REPLACE INTO session_index_stamps(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)", stamps.view_of())?
-    db.exec_each("DELETE FROM empty_sessions WHERE session_id = ?1", ids.view_of())?
-    db.exec_each("INSERT OR REPLACE INTO empty_sessions(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)", empty.view_of())?
 }
 
 pub fn upsert_search_documents_with_db(mut db: Database, docs: [SearchDocument]) needs { Sqlite } {
@@ -588,6 +597,7 @@ pub fn upsert_search_documents_with_db(mut db: Database, docs: [SearchDocument])
     } catch {
         _ => ()
     }
+    db.shrink_memory()
 }
 
 pub fn upsert_search_documents(move docs: Vec<SearchDocument>) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Sqlite } {
@@ -631,26 +641,27 @@ pub fn search_transcripts_with_db(mut db: Database, query: str, limit: u64) -> V
     if tokens.is_empty() { return Vec.new<TranscriptSearchHit>() }
     let fts_query = search_fts_query(tokens)
     let lim = if limit == 0u64 { SEARCH_DEFAULT_LIMIT } else { limit }
-    try {
-        let rs = db.query_params(
+    let res = try {
+        let out = Vec.with_capacity<TranscriptSearchHit>(lim)
+        let tok_view = tokens.view_of()
+        db.each_row(
             "SELECT d.session_id AS session_id, d.body AS body, d.document_id AS doc_id, bm25(session_search_fts) AS score FROM session_search_fts JOIN session_search_documents d ON d.document_id = session_search_fts.rowid WHERE session_search_fts MATCH ?1 ORDER BY score, doc_id LIMIT ?2",
             [SqlValue.text(fts_query), SqlValue.Int(lim.to_i64())],
-        )?
-        let rows = rs.len()
-        let out = Vec.with_capacity<TranscriptSearchHit>(rows)
-        let tok_view = tokens.view_of()
-        for r in 0..rows {
-            let session_id = rs.text(r, 0u64) ?? ""
+        ) { move row =>
+            let session_id = row.text(0u64, 0u64) ?? ""
             if !session_id.is_empty() {
-                let body = rs.text(r, 1u64) ?? ""
+                let body = row.text(0u64, 1u64) ?? ""
                 let snippet = search_snippet(body, tok_view)
                 out.push(TranscriptSearchHit { session_id: session_id, snippet: snippet })
             }
-        }
+            true
+        }?
         out
     } catch {
         _ => Vec.new<TranscriptSearchHit>()
     }
+    db.shrink_memory()
+    res
 }
 
 pub fn search_transcripts(query: str) -> Vec<TranscriptSearchHit> needs { std.sys.Env, std.sys.Fs, Sqlite } {

@@ -51,10 +51,8 @@ pub fn empty_vlist(view_h: f32, over: f32) -> ui.VList {
 }
 
 pub struct AppState {
-    // Catalog & precomputed O(1) display/lookup caches
+    // Catalog
     pub sessions: Vec<AgentSession> = Vec.new<AgentSession>()
-    pub displays: Vec<SessionDisplay> = Vec.new<SessionDisplay>()
-    pub id_map: Map<str, u64> = Map.new<str, u64>()
     pub visible: Vec<u64> = Vec.new<u64>()
     pub counts: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     pub provider_filter: Option<AgentProvider> = .None
@@ -90,6 +88,8 @@ pub struct AppState {
     pub indexed_total: u64 = 0u64
     // Environment & wakeup fd
     pub now_ns: i64 = 0i64
+    // No part of the window can be seen, so the clock stands still.
+    pub away: bool = false
     pub tz_offset_s: i64 = 0i64
     pub ghostty_available: bool = false
     pub wake_r_raw: i32 = -1i32
@@ -163,20 +163,11 @@ priv fn scroll_sidebar_to_row(mut s: AppState, row: u64) {
 }
 
 pub fn recompute_visible(mut s: AppState) {
-    s.visible = visible_session_indices_fast(
-        s.sessions.view_of(),
-        s.displays.view_of(),
-        s.id_map,
-        s.provider_filter,
-        s.query,
-        s.search_hits.view_of(),
-    )
+    s.visible = visible_session_indices(s.sessions.view_of(), s.provider_filter, s.query, s.search_hits.view_of())
 }
 
 pub fn bootstrap_state(mut s: AppState, move sessions: Vec<AgentSession>) {
     s.sessions = move sessions
-    s.displays = build_session_displays(s.sessions.view_of(), s.now_ns, s.tz_offset_s)
-    s.id_map = build_session_id_map(s.sessions.view_of())
     s.counts = provider_counts(s.sessions.view_of())
     s.catalog_loaded = true
     recompute_visible(mut s)
@@ -281,19 +272,17 @@ priv fn handle_catalog_loaded(
     }
 
     s.sessions = move sessions
-    s.displays = build_session_displays(s.sessions.view_of(), s.now_ns, s.tz_offset_s)
-    s.id_map = build_session_id_map(s.sessions.view_of())
     s.counts = provider_counts(s.sessions.view_of())
     s.catalog_loaded = true
     if !from_cache && scan_seq >= s.scan_seq {
         s.scanning = false
     }
 
-    // Remap selection in O(1) via id_map.
+    // The selected session can be in another place now, or gone.
     let need_reload = false
     s.selected_index = .None
     if prev_id is .Some(id) {
-        if s.id_map.lookup(id) is .Some(ix) && ix < s.sessions.len() {
+        if session_index(s.sessions.view_of(), id) is .Some(ix) {
             s.selected_index = .Some(ix)
             if s.sessions[ix].source_mtime_ns != prev_mtime || s.sessions[ix].source_size != prev_size {
                 need_reload = true
@@ -414,10 +403,7 @@ pub fn on(
                 let _ = s.chat_vlist.scroll_to(s.chat_vlist.offset())
             }
         }
-        Msg.ClockTick => {
-            s.now_ns = std.time.wall_ns()
-            refresh_display_times(s.sessions.view_of(), mut s.displays, s.now_ns, s.tz_offset_s)
-        }
+        Msg.ClockTick => { s.now_ns = std.time.wall_ns() }
         Msg.ToastTick => {
             let _ = s.toasts.tick(TOAST_TICK_MS)
         }

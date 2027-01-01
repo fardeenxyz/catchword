@@ -43,11 +43,12 @@ fn ty_mono() -> ui.Font { ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_
 
 // Shared metrics
 // While the window is not focused, macOS takes a press in the title bar (32 pt) as a window
-// drag and the click never arrives, so nothing clickable starts above TITLEBAR_H_PT. Both panes put their first
-// row of controls right below it, centered on y = 52.
+// drag and the click never arrives, so the sidebar keeps its controls below TITLEBAR_H_PT.
+// The detail header sits near the top edge to align with the top band of the window.
 pub const TITLEBAR_H_PT: f32 = 36.0
+pub const DETAIL_HEADER_TOP_PT: f32 = 12.0
 pub const CONTROL_ROW_H_PT: f32 = 32.0
-pub const HEADER_H_PT: f32 = 80.0       // title bar, control row and 12 pt below
+pub const HEADER_H_PT: f32 = 56.0       // 12 pt top, control row and 12 pt below
 pub const SIDEBAR_W_PT: f32 = 296.0
 pub const READ_COL_PT: f32 = 720.0      // transcript column
 pub const RADIUS_ROW_PT: f32 = 6.0

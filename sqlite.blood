@@ -24,6 +24,7 @@ shareable extern service Sqlite {
     fn column_real(statement: u64, at: i32) -> f64 = "sqlite3_column_double"
     fn column_blob(statement: u64, at: i32) -> u64 = "sqlite3_column_blob"
     fn column_bytes(statement: u64, at: i32) -> i32 = "sqlite3_column_bytes"
+    fn release_memory(db: u64) -> i32 = "sqlite3_db_release_memory"
     fn copy_out(@ptr mut to: [u8], from: u64, size: u64) -> u64 = "memcpy"
 }
 
@@ -198,26 +199,46 @@ priv fn column_bytes(statement: u64, at: i32) -> Vec<u8> needs { Sqlite } {
     let from = Sqlite.column_blob(statement, at)
     let size = Sqlite.column_bytes(statement, at).to_u64()
     if from == 0u64 || size == 0u64 { return Vec.new<u8>() }
-    let out = std.bytes.Bytes.zeroed(size)
-    let _ = Sqlite.copy_out(mut out.slice_mut(0u64, size), from, size)
-    out.into_vec()
+    let n = std.num.min<u64>(size, READ_BLOCK_BYTES)
+    let block = std.bytes.Bytes.zeroed(n)
+    if n == size {
+        let _ = Sqlite.copy_out(mut block.slice_mut(0u64, n), from, n)
+        return block.into_vec()
+    }
+    // A value this large is a message with pictures or files in it.
+    let out = Shortened {}
+    let at: u64 = 0u64
+    while at < size {
+        n = std.num.min<u64>(size - at, READ_BLOCK_BYTES)
+        let _ = Sqlite.copy_out(mut block.slice_mut(0u64, n), from + at, n)
+        out.add(block.view_range(0u64, n))
+        at += n
+    }
+    out.bytes.into_vec()
 }
 
-priv fn read_rows(statement: u64) -> Rows needs { Sqlite } fails { SqlError } {
-    let out = Rows { rows: Vec.new<Vec<SqlValue>>() }
+// Gives `each` the rows of a query until it returns false. Only one row is held at a time, and
+// `db` can answer other queries meanwhile.
+pub fn Database.each_row(db: Database, sql: str, params: [SqlValue], each: (move Rows) -> bool) needs { Sqlite } fails { SqlError } {
+    let statement = prepare(db, sql)?
+    defer { let _ = Sqlite.finalize(statement) }
+    bind(statement, params)?
     loop {
         let code = Sqlite.step(statement)
         check(code)?
-        if code != ROW { return out }
-        out.rows.push([column(statement, c) for c in 0i32..Sqlite.column_count(statement)])
+        if code != ROW { return }
+        let row = [column(statement, c) for c in 0i32..Sqlite.column_count(statement)]
+        if !each(Rows { rows: [row] }) { return }
     }
 }
 
 pub fn Database.query_params(mut db: Database, sql: str, params: [SqlValue]) -> Rows needs { Sqlite } fails { SqlError } {
-    let statement = prepare(db, sql)?
-    defer { let _ = Sqlite.finalize(statement) }
-    bind(statement, params)?
-    read_rows(statement)?
+    let out = Rows { rows: Vec.new<Vec<SqlValue>>() }
+    db.each_row(sql, params) { move row =>
+        out.rows.append_move(move row.rows)
+        true
+    }?
+    out
 }
 
 pub fn Database.query(mut db: Database, sql: str) -> Rows needs { Sqlite } fails { SqlError } {
@@ -239,6 +260,28 @@ pub fn Database.exec_each(mut db: Database, sql: str, rows: [Vec<SqlValue>]) nee
         check(Sqlite.step(statement))?
         check(Sqlite.reset(statement))?
     }
+}
+
+// Frees unused cached pages held by this connection.
+pub fn Database.shrink_memory(mut db: Database) needs { Sqlite } {
+    let _ = Sqlite.release_memory(db.handle)
+}
+
+pub linear struct Statement { priv handle: u64 }
+
+pub fn Database.prepare_statement(db: Database, sql: str) -> Statement needs { Sqlite } fails { SqlError } {
+    Statement { handle: prepare(db, sql)? }
+}
+
+pub fn Statement.run(mut st: Statement, values: [SqlValue]) needs { Sqlite } fails { SqlError } {
+    bind(st.handle, values)?
+    check(Sqlite.step(st.handle))?
+    check(Sqlite.reset(st.handle))?
+}
+
+pub fn Statement.close(move st: Statement) needs { Sqlite } {
+    let Statement { handle } = move st
+    let _ = Sqlite.finalize(handle)
 }
 
 // Ends the transaction that `begin` started: keeps its changes, or drops them when `result`

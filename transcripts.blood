@@ -12,7 +12,7 @@ const TR_MAX_MESSAGES: u64 = 500u64
 // The end of a log can be a few lines of pasted images. Then more of it is read, up to
 // the widest tail, until there is a conversation to show.
 const TR_ENOUGH_MESSAGES: u64 = 60u64
-const TR_WIDEST_TAIL_BYTES: u64 = 67_108_864u64
+const TR_WIDEST_TAIL_BYTES: u64 = 8_388_608u64
 const TR_OPENCODE_PAGE: u64 = 40u64
 const TR_OPENCODE_MAX_BYTES: u64 = 4_194_304u64
 const TR_STORED_MAX_BYTES: u64 = 4_194_304u64
@@ -637,13 +637,8 @@ priv fn tr_jsonl_fallback_id(provider: AgentProvider, index: u64) -> str {
 }
 
 priv fn tr_tail_messages(move msgs: Vec<TranscriptMessage>, max_count: u64) -> Vec<TranscriptMessage> {
-    if msgs.len() <= max_count { return msgs }
-    let start = msgs.len() - max_count
-    let out = Vec.with_capacity<TranscriptMessage>(max_count)
-    for i in start..msgs.len() {
-        out.push(msgs[i].clone())
-    }
-    out
+    if msgs.len() > max_count { msgs.drop_front(msgs.len() - max_count) }
+    msgs
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,7 +1485,7 @@ priv fn tr_load_stored_chat(home: str, dir: str) -> LoadedTranscript needs { std
 
 // Whether a log mentions a reply. Every tool's log does once it has one, so a log without
 // messages that does is in a format we can't read, not empty.
-priv fn tr_has_reply(log: str) -> bool { log.contains("\"assistant\"") }
+priv fn tr_has_reply(line: [u8]) -> bool { has_text(line, "\"assistant\"") }
 
 priv fn tr_said_count(loaded: LoadedTranscript) -> u64 {
     let n: u64 = 0u64
@@ -1526,12 +1521,10 @@ priv fn tr_cursor_message(mut out: Vec<TranscriptMessage>, role: TranscriptRole,
     }
 }
 
-priv fn tr_jsonl_line_may_match(line: str, provider: AgentProvider) -> bool {
+priv fn tr_jsonl_line_may_match(line: [u8], provider: AgentProvider) -> bool {
     match provider {
-        AgentProvider.Claude => line.contains("\"message\""),
-        AgentProvider.Pi => line.contains("\"message\""),
-        AgentProvider.Factory => line.contains("\"message\""),
-        AgentProvider.CommandCode => line.contains("\"role\""),
+        AgentProvider.Claude | AgentProvider.Pi | AgentProvider.Factory => has_text(line, "\"message\""),
+        AgentProvider.CommandCode => has_text(line, "\"role\""),
         _ => true,
     }
 }
@@ -1550,55 +1543,31 @@ priv fn tr_is_enough(loaded: LoadedTranscript, window: u64) -> bool {
 }
 
 priv fn tr_read_jsonl(path: str, provider: AgentProvider, window: u64) -> LoadedTranscript needs { std.sys.Fs } {
-    let tail = match read_file_tail_lines(path, window) {
-        .Some(t) => t,
-        .None => return loaded_missing(),
-    }
     let out = Vec.new<TranscriptMessage>()
-    if tail.text.is_empty() {
-        return LoadedTranscript {
-            messages: out,
-            truncated_large_file: tail.truncated,
-            source_bytes: tail.file_size,
-        }
-    }
-    let bytes: [u8] = tail.text
-    let total = bytes.len()
+    let replied = false
     let line_index: u64 = 0u64
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= total {
-        if i == total || bytes[i] == 10u8 {
-            let line_end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
-            if line_end > start {
-                let line = tail.text[start..line_end]
-                if tr_jsonl_line_may_match(line, provider) {
-                    let fallback = tr_jsonl_fallback_id(provider, line_index)
-                    tr_jsonl_line(mut out, line, provider, fallback)
-                }
-                line_index += 1u64
+    let end = each_line_at_end(path, window) { line =>
+        if !line.is_empty() {
+            if tr_jsonl_line_may_match(line, provider) {
+                tr_jsonl_line(mut out, line, provider, tr_jsonl_fallback_id(provider, line_index))
             }
-            start = i + 1u64
+            if out.is_empty() && !replied { replied = tr_has_reply(line) }
+            line_index += 1u64
         }
-        i += 1u64
     }
-    let cut = tail.truncated || out.len() > TR_MAX_MESSAGES
+    let .Some(log) = end else { return loaded_missing() }
+    let cut = log.truncated || out.len() > TR_MAX_MESSAGES
     let messages = tr_tail_messages(move out, TR_MAX_MESSAGES)
     LoadedTranscript {
-        unread: messages.is_empty() && tr_has_reply(tail.text),
+        unread: messages.is_empty() && replied,
         messages,
         truncated_large_file: cut,
-        source_bytes: tail.file_size,
+        source_bytes: log.file_size,
     }
 }
 
-priv fn tr_jsonl_line(mut out: Vec<TranscriptMessage>, line: str, provider: AgentProvider, fallback_id: str) {
-    let trimmed = std.text.trim(line)
-    if trimmed.is_empty() { return }
-    let object = match json_parse_text(trimmed) {
-        .Some(v) => v,
-        .None => return,
-    }
+priv fn tr_jsonl_line(mut out: Vec<TranscriptMessage>, line: [u8], provider: AgentProvider, fallback_id: str) {
+    let .Some(object) = json_parse_line(line) else { return }
     if !object.is_object() { return }
     match provider {
         AgentProvider.Pi => tr_jsonl_pi_factory(mut out, object, fallback_id),
@@ -1908,67 +1877,40 @@ priv fn tr_load_codex_rollout(path: str) -> LoadedTranscript needs { std.sys.Fs 
 }
 
 priv fn tr_read_codex_rollout(path: str, window: u64) -> LoadedTranscript needs { std.sys.Fs } {
-    let tail = match read_file_tail_lines(path, window) {
-        .Some(t) => t,
-        .None => return loaded_missing(),
-    }
-    if tail.text.is_empty() {
-        return LoadedTranscript {
-            messages: Vec.new<TranscriptMessage>(),
-            truncated_large_file: tail.truncated,
-            source_bytes: tail.file_size,
-        }
-    }
     let primary = Vec.new<TranscriptMessage>()
     let fallback_events = Vec.new<TranscriptMessage>()
     let call_names = Map.new<str, str>()
-    let bytes: [u8] = tail.text
-    let total = bytes.len()
-    let start: u64 = 0u64
-    let i: u64 = 0u64
+    let replied = false
     let line_index: u64 = 0u64
-    while i <= total {
-        if i == total || bytes[i] == 10u8 {
-            let line_end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
-            if line_end > start {
-                let line = tail.text[start..line_end]
-                // Fast substring filter skips 70%+ of non-message lines without JSON parsing.
-                let may_ri = line.contains("\"response_item\"")
-                let may_ev = !may_ri && primary.len() == 0u64 && line.contains("\"event_msg\"") && line.contains("\"item_completed\"")
-                if may_ri || may_ev {
-                    let trimmed = std.text.trim(line)
-                    if !trimmed.is_empty() {
-                        if json_parse_text(trimmed) is .Some(object) {
-                            if object.is_object() {
-                                let ty = json_str(object, "type") ?? ""
-                                if ty == "response_item" {
-                                    if object.get_view("payload") is .Some(payload) {
-                                        if payload.is_object() {
-                                            let timestamp = json_date(object, "timestamp")
-                                            let fallback = tr_seq_id("codex-", "", line_index)
-                                            tr_codex_response_item(mut primary, mut call_names, payload, timestamp, fallback)
-                                        }
-                                    }
-                                } else if ty == "event_msg" && primary.len() == 0u64 {
-                                    tr_codex_event_msg(mut fallback_events, object, line_index)
-                                }
-                            }
+    let end = each_line_at_end(path, window) { line =>
+        if !line.is_empty() {
+            // Most lines are neither, and are skipped without reading their JSON.
+            let may_ri = has_text(line, "\"response_item\"")
+            let may_ev = !may_ri && primary.is_empty() && has_text(line, "\"event_msg\"") && has_text(line, "\"item_completed\"")
+            if (may_ri || may_ev) && json_parse_line(line) is .Some(object) {
+                match json_str(object, "type") ?? "" {
+                    "response_item" => {
+                        if object.get_view("payload") is .Some(payload) && payload.is_object() {
+                            let fallback = tr_seq_id("codex-", "", line_index)
+                            tr_codex_response_item(mut primary, mut call_names, payload, json_date(object, "timestamp"), fallback)
                         }
                     }
+                    "event_msg" => { if primary.is_empty() { tr_codex_event_msg(mut fallback_events, object, line_index) } }
+                    _ => {}
                 }
-                line_index += 1u64
             }
-            start = i + 1u64
+            if primary.is_empty() && !replied { replied = tr_has_reply(line) }
+            line_index += 1u64
         }
-        i += 1u64
     }
-    let chosen = if primary.len() > 0u64 { primary } else { fallback_events }
+    let .Some(log) = end else { return loaded_missing() }
+    let chosen = if primary.is_empty() { fallback_events } else { primary }
     let messages = tr_tail_messages(move chosen, TR_MAX_MESSAGES)
     LoadedTranscript {
-        unread: messages.is_empty() && tr_has_reply(tail.text),
+        unread: messages.is_empty() && replied,
         messages,
-        truncated_large_file: tail.truncated,
-        source_bytes: tail.file_size,
+        truncated_large_file: log.truncated,
+        source_bytes: log.file_size,
     }
 }
 
@@ -2020,80 +1962,67 @@ priv fn tr_opencode_current(db_path: str, session_id: str) -> LoadedTranscript n
     let db = try { Database.open(db_path)? } catch { _ => return out }
     defer Database.close(move db)
 
-    // Newest first, a page at a time: one message can hold megabytes of tool output.
-    let pages = Vec.new<Rows>()
-    let count: u64 = 0u64
+    // Newest first, one at a time: a message can hold megabytes of tool output.
+    let newest_first = Vec.new<Vec<TranscriptMessage>>()
     let bytes: u64 = 0u64
-    let before = std.i64.MAX
-    loop {
-        let params: Vec<SqlValue> = [SqlValue.text(session_id), SqlValue.Int(before)]
-        let sql = "SELECT id, type, time_created, data, seq FROM session_message WHERE session_id = ?1 AND seq < ?2 AND type IN ('user', 'assistant') ORDER BY seq DESC LIMIT ${TR_OPENCODE_PAGE}"
-        let rows = try { db.query_params(sql, params.view_of())? } catch { _ => break }
-        let n = rows.len()
-        if n == 0u64 {
-            out.unread = count > 0u64
-            break
-        }
-        for r in 0u64..n { bytes += (rows.text(r, 3u64) ?? "").len() }
-        before = rows.int(n - 1u64, 4u64) ?? 0i64
-        count += n
-        pages.push(move rows)
-        if n < TR_OPENCODE_PAGE { break }
-        if count >= TR_MAX_MESSAGES || bytes >= TR_OPENCODE_MAX_BYTES {
-            out.truncated_large_file = true
-            break
-        }
+    let cut = false
+    let sql = "SELECT id, type, time_created, data, length(CAST(data AS BLOB)) FROM session_message WHERE session_id = ?1 AND type IN ('user', 'assistant') ORDER BY seq DESC"
+    let read = try db.each_row(sql, [SqlValue.text(session_id)]) { move row =>
+        newest_first.push(tr_opencode_message(db, row))
+        bytes += (row.int(0u64, 4u64) ?? 0i64).to_u64()
+        let count = newest_first.len()
+        cut = count % TR_OPENCODE_PAGE == 0u64 && (count >= TR_MAX_MESSAGES || bytes >= TR_OPENCODE_MAX_BYTES)
+        !cut
     }
+    if read is .Ok(_) { out.unread = !newest_first.is_empty() }
+    newest_first.reverse()
+    for messages in move newest_first { out.messages.append_move(move messages) }
+    out.truncated_large_file = cut || out.messages.len() > TR_MAX_MESSAGES
+    out.messages = tr_tail_messages(move out.messages, TR_MAX_MESSAGES)
+    out
+}
 
-    for p in 0u64..pages.len() {
-        let rows = pages[pages.len() - 1u64 - p]
-        for k in 0u64..rows.len() {
-            let r = rows.len() - 1u64 - k
-            let id = rows.text(r, 0u64) ?? ""
-            let .Some(data) = json_parse_text(rows.text(r, 3u64) ?? "") else { continue }
-            let timestamp: Option<std.time.Timestamp> = match rows.real(r, 2u64) {
-                .Some(ms) => timestamp_from_numeric(ms),
-                .None => .None,
-            }
-            if (rows.text(r, 1u64) ?? "") == "user" {
-                if clean_text(json_str(data, "text") ?? "") is .Some(text) {
-                    out.messages.push(tr_plain_message(id, .User, text, timestamp, .None))
-                }
-                continue
-            }
-            tr_opencode_reply(mut out.messages, mut db, id, data, timestamp)
-        }
+priv fn tr_opencode_message(db: Database, row: Rows) -> Vec<TranscriptMessage> needs { Sqlite } {
+    let out = Vec.new<TranscriptMessage>()
+    let .Some(stored) = row.bytes(0u64, 3u64) else { return out }
+    let .Some(data) = json_parse_line(stored) else { return out }
+    let id = row.text(0u64, 0u64) ?? ""
+    let timestamp: Option<std.time.Timestamp> = match row.real(0u64, 2u64) {
+        .Some(ms) => timestamp_from_numeric(ms),
+        .None => .None,
     }
-    if out.messages.len() > TR_MAX_MESSAGES {
-        out.truncated_large_file = true
-        out.messages = tr_tail_messages(move out.messages, TR_MAX_MESSAGES)
+    if (row.text(0u64, 1u64) ?? "") == "user" {
+        if clean_text(json_str(data, "text") ?? "") is .Some(text) {
+            out.push(tr_plain_message(id, .User, text, timestamp, .None))
+        }
+    } else {
+        tr_opencode_reply(mut out, db, id, data, timestamp)
     }
     out
 }
 
 priv fn tr_opencode_reply(
     mut out: Vec<TranscriptMessage>,
-    mut db: Database,
+    db: Database,
     id: str,
     data: std.json.Value,
     timestamp: Option<std.time.Timestamp>,
 ) needs { Sqlite } {
-    let parts = Vec.new<std.json.Value>()
-    if data.get_view("content") is .Some(content) && content.is_array() {
-        for i in 0u64..content.len() {
-            if content.at_view(i) is .Some(part) { parts.push(part.to_owned()) }
-        }
-    }
-    if parts.is_empty() {
-        let params: Vec<SqlValue> = [SqlValue.text(id)]
+    let agent = json_str(data, "agent")
+    if data.get_view("content") is .Some(std.json.Value.List { items }) && items.len() > 0u64 {
+        let parts = std.buf.view_of(items)
+        for i in 0u64..parts.len() { tr_opencode_part(mut out, parts[i], .Assistant, id, i, timestamp, agent) }
+    } else {
+        let i: u64 = 0u64
         let sql = "SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal LIMIT 40"
-        if (try db.query_params(sql, params.view_of())) is .Ok(rows) {
-            for r in 0u64..rows.len() {
-                if json_parse_text(rows.text(r, 0u64) ?? "") is .Some(part) { parts.push(move part) }
+        let _ = try db.each_row(sql, [SqlValue.text(id)]) { move row =>
+            if row.bytes(0u64, 0u64) is .Some(stored) && json_parse_line(stored) is .Some(part) {
+                tr_opencode_part(mut out, part, .Assistant, id, i, timestamp, agent)
+                i += 1u64
             }
+            true
         }
     }
-    tr_opencode_messages(mut out, parts.view_of(), .None, .Assistant, id, timestamp, json_str(data, "agent"))
     // A reply that failed has no content, only the reason.
     if clean_text(tr_nested_field_str(data, "error", "message") ?? "") is .Some(reason) {
         out.push(TranscriptMessage {
@@ -2106,44 +2035,20 @@ priv fn tr_opencode_reply(
     }
 }
 
+priv fn tr_opencode_part(mut out: Vec<TranscriptMessage>, part: std.json.Value, role: TranscriptRole, id_base: str, index: u64, timestamp: Option<std.time.Timestamp>, subtitle: Option<str>) {
+    if tr_should_skip_content_block(part) { return }
+    if tr_is_tool_object(part) {
+        out.push(tr_tool_activity_message(part, tr_seq_id(id_base, "-tool-", index), timestamp, .None))
+    } else if tr_chat_text(part) is .Some(raw) && clean_text(raw) is .Some(text) {
+        out.push(tr_plain_message(tr_seq_id(id_base, "-text-", index), role, text, timestamp, subtitle))
+    }
+}
+
 priv fn tr_opencode_messages(mut out: Vec<TranscriptMessage>, parts: [std.json.Value], fallback: Option<str>, role: TranscriptRole, id_base: str, timestamp: Option<std.time.Timestamp>, subtitle: Option<str>) {
     let before = out.len()
-    for i in 0..parts.len() {
-        let part = parts[i]
-        if tr_should_skip_content_block(part) { continue }
-        if tr_is_tool_object(part) {
-            let msg_id = tr_seq_id(id_base, "-tool-", i)
-            let msg = tr_tool_activity_message(part, msg_id, timestamp, .None)
-            out.push(move msg)
-            continue
-        }
-        match tr_chat_text(part) {
-            .Some(raw) => {
-                match clean_text(raw) {
-                    .Some(text) => {
-                        let msg_id = tr_seq_id(id_base, "-text-", i)
-                        let msg = tr_plain_message(msg_id, role, text, timestamp, subtitle)
-                        out.push(move msg)
-                    }
-                    .None => {}
-                }
-            }
-            .None => {}
-        }
-    }
-    if out.len() == before {
-        match fallback {
-            .Some(raw) => {
-                match clean_text(raw) {
-                    .Some(text) => {
-                        let msg = tr_plain_message(id_base, role, text, timestamp, subtitle)
-                        out.push(move msg)
-                    }
-                    .None => {}
-                }
-            }
-            .None => {}
-        }
+    for i in 0u64..parts.len() { tr_opencode_part(mut out, parts[i], role, id_base, i, timestamp, subtitle) }
+    if out.len() == before && clean_text(fallback ?? "") is .Some(text) {
+        out.push(tr_plain_message(id_base, role, text, timestamp, subtitle))
     }
 }
 
@@ -2156,22 +2061,12 @@ priv fn tr_opencode_db(session: AgentSession) -> Vec<TranscriptMessage> needs { 
     defer Database.close(move db)
 
     let params: Vec<SqlValue> = [SqlValue.text(session.session_id.clone())]
-    let msg_sql = "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 140"
-    let msg_rows = try { db.query_params(msg_sql, params.view_of())? } catch { _ => return out }
-    if msg_rows.len() == 0u64 { return out }
-
-    let parts_by_msg = Map.new<str, Vec<str>>()
     let part_sql = "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 2000"
-    let part_rows_opt: Option<Rows> = try {
-        Option<Rows>.Some(db.query_params(part_sql, params.view_of())?)
-    } catch {
-        _ => .None
-    }
-    if part_rows_opt is .Some(part_rows) {
-        for pr in 0..part_rows.len() {
-            let mid = part_rows.text(pr, 0u64) ?? ""
-            let pdata = part_rows.text(pr, 1u64) ?? ""
-            if mid.is_empty() || pdata.is_empty() { continue }
+    let parts_by_msg = Map.new<str, Vec<str>>()
+    let _ = try db.each_row(part_sql, params.view_of()) { move row =>
+        let mid = row.text(0u64, 0u64) ?? ""
+        let pdata = row.text(0u64, 1u64) ?? ""
+        if !mid.is_empty() && !pdata.is_empty() {
             let allow = match parts_by_msg.get_view(mid) {
                 .Some(existing) => existing.len() < 40u64,
                 .None => true,
@@ -2180,48 +2075,52 @@ priv fn tr_opencode_db(session: AgentSession) -> Vec<TranscriptMessage> needs { 
                 parts_by_msg.push_entry(move mid, move pdata)
             }
         }
+        true
     }
 
-    for r in 0..msg_rows.len() {
-        let message_id = msg_rows.text(r, 0u64) ?? ""
-        if message_id.is_empty() { continue }
-        let message_data = msg_rows.text(r, 2u64) ?? ""
-        if message_data.is_empty() { continue }
-        let message_obj = match json_parse_text(message_data) {
-            .Some(v) => v,
-            .None => continue,
-        }
-        if !message_obj.is_object() { continue }
-        let role = tr_role(json_str(message_obj, "role"))
-        let parts = Vec.new<std.json.Value>()
-        if parts_by_msg.get_view(message_id) is .Some(raw_parts) {
-            for pi in 0..raw_parts.len() {
-                if json_parse_text(raw_parts[pi]) is .Some(pv) {
-                    parts.push(move pv)
+    let msg_sql = "SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC LIMIT 140"
+    let _ = try db.each_row(msg_sql, params.view_of()) { move row =>
+        let message_id = row.text(0u64, 0u64) ?? ""
+        if !message_id.is_empty() {
+            let message_data = row.text(0u64, 2u64) ?? ""
+            if !message_data.is_empty() {
+                if json_parse_text(message_data) is .Some(message_obj) {
+                    if message_obj.is_object() {
+                        let role = tr_role(json_str(message_obj, "role"))
+                        let parts = Vec.new<std.json.Value>()
+                        if parts_by_msg.get_view(message_id) is .Some(raw_parts) {
+                            for pi in 0..raw_parts.len() {
+                                if json_parse_text(raw_parts[pi]) is .Some(pv) {
+                                    parts.push(move pv)
+                                }
+                            }
+                        }
+                        let summary_title: Option<str> = match message_obj.get_view("summary") {
+                            .Some(summary) => json_str(summary, "title"),
+                            .None => .None,
+                        }
+                        let fallback: Option<str> = match tr_clone_opt_str(summary_title) {
+                            .Some(s) => .Some(s),
+                            .None => json_str(message_obj, "title"),
+                        }
+                        let created: Option<std.time.Timestamp> = match message_obj.get_view("time") {
+                            .Some(tm) => json_date(tm, "created"),
+                            .None => .None,
+                        }
+                        let timestamp: Option<std.time.Timestamp> = match created {
+                            .Some(t) => .Some(t),
+                            .None => match row.real(0u64, 1u64) {
+                                .Some(secs) => timestamp_from_numeric(secs),
+                                .None => .None,
+                            },
+                        }
+                        let subtitle = json_str(message_obj, "agent")
+                        tr_opencode_messages(mut out, parts.view_of(), fallback, role, message_id, timestamp, subtitle)
+                    }
                 }
             }
         }
-        let summary_title: Option<str> = match message_obj.get_view("summary") {
-            .Some(summary) => json_str(summary, "title"),
-            .None => .None,
-        }
-        let fallback: Option<str> = match tr_clone_opt_str(summary_title) {
-            .Some(s) => .Some(s),
-            .None => json_str(message_obj, "title"),
-        }
-        let created: Option<std.time.Timestamp> = match message_obj.get_view("time") {
-            .Some(tm) => json_date(tm, "created"),
-            .None => .None,
-        }
-        let timestamp: Option<std.time.Timestamp> = match created {
-            .Some(t) => .Some(t),
-            .None => match msg_rows.real(r, 1u64) {
-                .Some(secs) => timestamp_from_numeric(secs),
-                .None => .None,
-            },
-        }
-        let subtitle = json_str(message_obj, "agent")
-        tr_opencode_messages(mut out, parts.view_of(), fallback, role, message_id, timestamp, subtitle)
+        true
     }
     out
 }
@@ -2235,12 +2134,8 @@ priv fn tr_opencode_storage_parts(message_id: str) -> Vec<std.json.Value> needs 
     let order = tr_oldest_order(mtimes.view_of(), 40u64)
     for oi in 0..order.len() {
         let path = paths[order[oi]]
-        let tail = match read_file_tail_lines(path, TR_JSONL_TAIL_BYTES) {
-            .Some(t) => t,
-            .None => continue,
-        }
-        if tail.text.is_empty() { continue }
-        match json_parse_text(tail.text) {
+        let .Some(file) = read_file_head(path, TR_JSONL_TAIL_BYTES) else { continue }
+        match json_parse_line(file.bytes) {
             .Some(v) => {
                 if v.is_object() {
                     out.push(move v)
@@ -2261,15 +2156,8 @@ priv fn tr_opencode_storage(session: AgentSession) -> Vec<TranscriptMessage> nee
     let order = tr_oldest_order(mtimes.view_of(), 120u64)
     for oi in 0..order.len() {
         let message_url = paths[order[oi]]
-        let tail = match read_file_tail_lines(message_url, TR_JSONL_TAIL_BYTES) {
-            .Some(t) => t,
-            .None => continue,
-        }
-        if tail.text.is_empty() { continue }
-        let object = match json_parse_text(tail.text) {
-            .Some(v) => v,
-            .None => continue,
-        }
+        let .Some(file) = read_file_head(message_url, TR_JSONL_TAIL_BYTES) else { continue }
+        let .Some(object) = json_parse_line(file.bytes) else { continue }
         if !object.is_object() { continue }
         let stem = file_stem(file_name(message_url))
         let message_id = tr_first_str_or(object, ["id"], stem)

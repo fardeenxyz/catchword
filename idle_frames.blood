@@ -1,0 +1,118 @@
+namespace catchword
+
+// A frame is a picture of the whole window: 20 MB at 2880 x 1800 pixels. macOS keeps several of
+// them to draw into and never gives one back by itself. While nothing changes only the one on
+// screen is needed, so the rest are freed as soon as the window is still. The next frame makes
+// new ones, which takes it about a millisecond more.
+//
+// This can't wait long: macOS frees none once the window is out of sight, so it has to be done
+// before the person has gone to another app.
+
+priv const STILL_MS: u64 = 150u64
+// Drawing takes a few milliseconds, so one frame to draw into and one on screen are enough.
+priv const MOST_FRAMES: u64 = 2u64
+// How often to look whether the window can be seen again. Most ways back also send an event.
+priv const LOOK_MS: u64 = 5_000u64
+// NSApplicationOcclusionStateVisible
+priv const APP_VISIBLE: u64 = 2u64
+
+// Whether frames may be waiting to be freed, and when the last one was drawn.
+pub struct IdleFrames {
+    drawn_ns: u64 = 0u64
+    held: bool = false
+}
+
+// To call at the end of every turn. `draws`: the next turn draws a frame. `away`: the window is
+// out of sight. Returns how long the next turn may wait when nothing happens.
+pub fn IdleFrames.turn(mut f: IdleFrames, now_ns: u64, draws: bool, away: bool) -> u64 needs { Cocoa } {
+    if draws {
+        f.drawn_ns = now_ns
+        f.held = true
+    } else if f.held && now_ns >= f.drawn_ns + STILL_MS * 1_000_000u64 {
+        free_unused_frames()
+        f.held = false
+    }
+    if f.held { STILL_MS } else if away { LOOK_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }
+}
+
+// True while no part of the window can be seen: hidden, in the Dock, on another desktop or behind
+// other windows. macOS keeps the frames drawn then until it is back, so the clock must not draw.
+pub fn out_of_sight() -> bool needs { Cocoa } {
+    let .Some(app) = Cocoa.shared_application(Cocoa.application_class()) else { return false }
+    (Cocoa.occlusion_state(app) & APP_VISIBLE) == 0u64
+}
+
+// An Objective-C object.
+@repr(transparent)
+@derive(Copy)
+pub struct ObjcId { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct FrameSize { pub w: f64, pub h: f64 }
+
+// Parts of AppKit and Core Animation. Only the main thread may call these.
+pub extern service Cocoa {
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSApplication") fn application_class() -> ObjcId
+    @objc_class("CAMetalLayer") fn metal_layer_class() -> ObjcId
+    @objc("sharedApplication") fn shared_application(class: ObjcId) -> Option<ObjcId>
+    @objc("occlusionState") fn occlusion_state(application: ObjcId) -> u64
+    @objc("windows") fn windows(application: ObjcId) -> Option<ObjcId>
+    @objc("contentView") fn content_view(window: ObjcId) -> Option<ObjcId>
+    @objc("subviews") fn subviews(view: ObjcId) -> Option<ObjcId>
+    @objc("layer") fn layer(view: ObjcId) -> Option<ObjcId>
+    @objc("count") fn count(array: ObjcId) -> u64
+    @objc("objectAtIndex:") fn at(array: ObjcId, ix: u64) -> Option<ObjcId>
+    @objc("isKindOfClass:") fn is_kind(object: ObjcId, class: ObjcId) -> bool
+    @objc("drawableSize") fn frame_size(layer: ObjcId) -> FrameSize
+    @objc("setDrawableSize:") fn set_frame_size(layer: ObjcId, move size: FrameSize)
+    @objc("setMaximumDrawableCount:") fn set_most_frames(layer: ObjcId, count: u64)
+    fn set_process_env(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+// Bounds the window's Metal swap queue before startup draws allocate a third 20 MB surface.
+pub fn cap_frame_count() needs { Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    let metal = Cocoa.metal_layer_class()
+    let .Some(app) = Cocoa.shared_application(Cocoa.application_class()) else { return }
+    let .Some(windows) = Cocoa.windows(app) else { return }
+    for w in 0..Cocoa.count(windows) {
+        let .Some(window) = Cocoa.at(windows, w) else { continue }
+        let .Some(content) = Cocoa.content_view(window) else { continue }
+        let .Some(views) = Cocoa.subviews(content) else { continue }
+        for v in 0..Cocoa.count(views) {
+            let .Some(view) = Cocoa.at(views, v) else { continue }
+            let .Some(layer) = Cocoa.layer(view) else { continue }
+            if !Cocoa.is_kind(layer, metal) { continue }
+            Cocoa.set_most_frames(layer, MOST_FRAMES)
+        }
+    }
+}
+
+// Core Animation frees every frame that is not on screen or on its way there when the size of
+// the frames changes, so the size is changed by one pixel and put back.
+priv fn free_unused_frames() needs { Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    let metal = Cocoa.metal_layer_class()
+    let .Some(app) = Cocoa.shared_application(Cocoa.application_class()) else { return }
+    let .Some(windows) = Cocoa.windows(app) else { return }
+    for w in 0..Cocoa.count(windows) {
+        let .Some(window) = Cocoa.at(windows, w) else { continue }
+        let .Some(content) = Cocoa.content_view(window) else { continue }
+        let .Some(views) = Cocoa.subviews(content) else { continue }
+        for v in 0..Cocoa.count(views) {
+            let .Some(view) = Cocoa.at(views, v) else { continue }
+            let .Some(layer) = Cocoa.layer(view) else { continue }
+            if !Cocoa.is_kind(layer, metal) { continue }
+            let size = Cocoa.frame_size(layer)
+            if size.w < 1.0 || size.h < 1.0 { continue }
+            Cocoa.set_most_frames(layer, MOST_FRAMES)
+            Cocoa.set_frame_size(layer, FrameSize { w: size.w, h: size.h + 1.0 })
+            Cocoa.set_frame_size(layer, size)
+        }
+    }
+}

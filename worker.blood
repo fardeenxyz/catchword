@@ -4,18 +4,20 @@ namespace catchword
 //   1. scanner_worker: persistent SQLite WAL writer, instant cached catalog
 //      startup, parallel incremental provider scan, and preemptible batched
 //      FTS5 indexing.
-//   2. transcript_worker: 32-entry in-memory LRU cache, latest-wins rapid
-//      scroll coalescing, immediate UI delivery, and async FTS upsert handoff.
+//   2. transcript_worker: latest-wins rapid scroll coalescing, immediate UI
+//      delivery, and async FTS upsert handoff. Keeps no chats: reading one again
+//      takes a few milliseconds.
 //   3. search_worker: persistent SQLite reader with native 90ms channel
 //      debounce (0% idle CPU).
 //   4. action_worker: dedicated lane for Ghostty launch, Finder reveal, and
 //      clipboard copies.
 
-priv const INDEX_BATCH_COUNT: u64 = 64u64
-priv const INDEX_BATCH_BYTES: u64 = 1_572_864u64
-priv const TRANSCRIPT_LRU_CAP: u64 = 32u64
+priv const INDEX_BATCH_COUNT: u64 = 16u64
+priv const INDEX_BATCH_BYTES: u64 = 524_288u64
 priv const SEARCH_DEBOUNCE_NS: u64 = 90_000_000u64
 priv const SEARCH_RESULT_LIMIT: u64 = 80u64
+// The window counts its refreshes from here (`AppState.scan_seq`).
+priv const LAUNCH_SCAN: u64 = 1u64
 
 pub enum ScanCmd {
     Refresh { seq: u64 }
@@ -253,11 +255,11 @@ priv fn index_stale_sessions(
         .None => return IndexYield.Done,
     }
 
-    let missing = Vec.new<AgentSession>()
+    let missing = Vec.new<u64>()
     for i in 0..sessions.len() {
         let s = sessions[i]
         if session_needs_index(s, stamps) {
-            missing.push(s.clone())
+            missing.push(i)
         }
     }
 
@@ -310,7 +312,7 @@ priv fn index_stale_sessions(
             return IndexYield.PendingRefresh { seq }
         }
 
-        let sess = missing[i]
+        let sess = sessions[missing[i]]
         let result = load_transcript(sess)
         let doc = search_document_from_transcript(sess, result)
         found_empty = found_empty || doc.nothing_said
@@ -337,6 +339,31 @@ priv fn index_stale_sessions(
     IndexYield.Done
 }
 
+// Finds new and changed sessions, then saves and shows the list.
+//
+// What was known before is read from the database each time. The window has a list of its own,
+// and keeping another one here between scans would only take up memory.
+priv fn scan_catalog(
+    mut opt_db: Option<Database>,
+    scan_seq: u64,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    wake_w: i32,
+) -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Sqlite } {
+    let known = db_load_catalog(mut opt_db)
+    // At launch the list from last time is on screen before the scan starts.
+    if scan_seq == LAUNCH_SCAN { emit_catalog(mut opt_db, known.sessions.view_of(), true, 0u64, ev_sink, wake_w) }
+
+    emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: true })
+    let known_empty = known.sessions.is_empty()
+    let found = scan_sessions_incremental(move known.sessions, known.watermarks)
+    if found.changed || known_empty {
+        db_save_catalog(mut opt_db, found.sessions.view_of(), found.watermarks)
+        emit_catalog(mut opt_db, found.sessions.view_of(), false, scan_seq, ev_sink, wake_w)
+    }
+    emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: false })
+    move found.sessions
+}
+
 pub fn scanner_worker(
     cmd_ch: std.sync.Channel<ScanCmd>,
     ev_sink: std.sync.Sink<WorkerEvent>,
@@ -344,38 +371,7 @@ pub fn scanner_worker(
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Sqlite } {
     let opt_db: Option<Database> = open_search_writer()
     defer close_opt_db(move opt_db)
-
-    // Startup Phase 1 (<3ms): load cached catalog from SQLite and display immediately.
-    let loaded = db_load_catalog(mut opt_db)
-    let cached_sessions = loaded.sessions
-    let cached_watermarks = loaded.watermarks
-    emit_catalog(mut opt_db, cached_sessions.view_of(), true, 0u64, ev_sink, wake_w)
-
-    // Startup Phase 2: parallel incremental scan across all 7 providers.
-    emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: true })
-    let had_empty_cache = cached_sessions.is_empty()
-    let startup_res = scan_sessions_incremental(cached_sessions.view_of(), cached_watermarks)
-    if startup_res.changed || had_empty_cache {
-        db_save_catalog(mut opt_db, startup_res.sessions.view_of(), startup_res.watermarks)
-        emit_catalog(mut opt_db, startup_res.sessions.view_of(), false, 1u64, ev_sink, wake_w)
-    }
-    cached_sessions = move startup_res.sessions
-    cached_watermarks = move startup_res.watermarks
-    emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: false })
-
-    // Startup Phase 3: incremental background FTS5 indexing (yields on Refresh/Close).
-    let pending_refresh: Option<u64> = match index_stale_sessions(
-        mut opt_db,
-        cached_sessions.view_of(),
-        1u64,
-        cmd_ch,
-        ev_sink,
-        wake_w,
-    ) {
-        IndexYield.Done => .None,
-        IndexYield.Closed => return,
-        IndexYield.PendingRefresh { seq } => .Some(seq),
-    }
+    let pending_refresh: Option<u64> = .Some(LAUNCH_SCAN)
 
     // Main command loop: blocks on cmd_ch.recv() (0% idle CPU).
     loop {
@@ -415,24 +411,8 @@ pub fn scanner_worker(
                 }
                 if closed { break }
 
-                emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: true })
-                let res = scan_sessions_incremental(cached_sessions.view_of(), cached_watermarks)
-                if res.changed || cached_sessions.is_empty() {
-                    db_save_catalog(mut opt_db, res.sessions.view_of(), res.watermarks)
-                }
-                emit_catalog(mut opt_db, res.sessions.view_of(), false, latest_seq, ev_sink, wake_w)
-                cached_sessions = move res.sessions
-                cached_watermarks = move res.watermarks
-                emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: false })
-
-                match index_stale_sessions(
-                    mut opt_db,
-                    cached_sessions.view_of(),
-                    latest_seq,
-                    cmd_ch,
-                    ev_sink,
-                    wake_w,
-                ) {
+                let sessions = scan_catalog(mut opt_db, latest_seq, ev_sink, wake_w)
+                match index_stale_sessions(mut opt_db, sessions.view_of(), latest_seq, cmd_ch, ev_sink, wake_w) {
                     IndexYield.Done => (),
                     IndexYield.Closed => break,
                     IndexYield.PendingRefresh { seq: next_seq } => {
@@ -470,88 +450,8 @@ pub fn scanner_worker(
 }
 
 // ---------------------------------------------------------------------------
-// Lane 2: Transcript loader + 32-entry LRU cache
+// Lane 2: Transcript loader
 // ---------------------------------------------------------------------------
-
-priv struct CachedTranscript {
-    key_id: str
-    mtime_ns: i64
-    size: u64
-    tz_offset_s: i64
-    result: TranscriptResult
-}
-
-priv fn lru_get(
-    mut cache: Vec<CachedTranscript>,
-    key_id: str,
-    mtime_ns: i64,
-    size: u64,
-    tz_offset_s: i64,
-) -> Option<TranscriptResult> {
-    let hit_ix: Option<u64> = .None
-    for i in 0..cache.len() {
-        let e = cache[i]
-        if e.key_id == key_id
-            && e.mtime_ns == mtime_ns
-            && e.size == size
-            && e.tz_offset_s == tz_offset_s
-        {
-            hit_ix = .Some(i)
-            break
-        }
-    }
-    match hit_ix {
-        .None => .None,
-        .Some(ix) => {
-            if ix > 0u64 {
-                match try cache.remove(ix) {
-                    .Ok(entry) => {
-                        let _ = try cache.insert(0u64, move entry)
-                    }
-                    .Err(_) => (),
-                }
-            }
-            if cache.len() > 0u64 {
-                .Some(cache[0u64].result.clone())
-            } else {
-                .None
-            }
-        }
-    }
-}
-
-priv fn lru_put(
-    mut cache: Vec<CachedTranscript>,
-    move key_id: str,
-    mtime_ns: i64,
-    size: u64,
-    tz_offset_s: i64,
-    move result: TranscriptResult,
-) {
-    let existing_ix: Option<u64> = .None
-    for i in 0..cache.len() {
-        if cache[i].key_id == key_id {
-            existing_ix = .Some(i)
-            break
-        }
-    }
-    if existing_ix is .Some(ix) {
-        let _ = try cache.remove(ix)
-    }
-    let _ = try cache.insert(0u64, CachedTranscript {
-        key_id,
-        mtime_ns,
-        size,
-        tz_offset_s,
-        result,
-    })
-    while cache.len() > TRANSCRIPT_LRU_CAP {
-        match try cache.pop() {
-            .Ok(_) => (),
-            .Err(_) => break,
-        }
-    }
-}
 
 pub fn transcript_worker(
     cmd_ch: std.sync.Channel<TranscriptCmd>,
@@ -559,7 +459,8 @@ pub fn transcript_worker(
     scan_sink: std.sync.Sink<ScanCmd>,
     wake_w: i32,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, Sqlite } {
-    let cache = Vec.with_capacity<CachedTranscript>(TRANSCRIPT_LRU_CAP)
+    // Chats already given to the index, as they were then.
+    let indexed = Map.new<str, FileStamp>()
 
     loop {
         let first = match try cmd_ch.recv() {
@@ -590,41 +491,21 @@ pub fn transcript_worker(
         }
         if closed { break }
 
-        match lru_get(
-            mut cache,
-            session.id,
-            session.source_mtime_ns,
-            session.source_size,
-            tz_offset_s,
-        ) {
-            .Some(hit_result) => {
-                emit_event(ev_sink, wake_w, WorkerEvent.TranscriptLoaded {
-                    seq,
-                    session_id: session.id.clone(),
-                    result: move hit_result,
-                })
-            }
-            .None => {
-                let result = load_transcript_structured(session, tz_offset_s)
-                let has_messages = result.messages.len() > 0u64
-                lru_put(
-                    mut cache,
-                    session.id.clone(),
-                    session.source_mtime_ns,
-                    session.source_size,
-                    tz_offset_s,
-                    result.clone(),
-                )
-                // Deliver to UI immediately before any SQLite indexing work.
-                emit_event(ev_sink, wake_w, WorkerEvent.TranscriptLoaded {
-                    seq,
-                    session_id: session.id.clone(),
-                    result: move result,
-                })
-                if has_messages && cache.len() > 0u64 {
-                    let doc = search_document_from_transcript(session, cache[0u64].result)
-                    let _ = scan_sink.try_send(ScanCmd.IndexDoc { doc })
-                }
+        let result = load_transcript_structured(session, tz_offset_s)
+        // The window shows the items. The messages are only for the index.
+        let messages = std.mem.take(mut result.messages)
+        // Deliver to UI immediately before any SQLite indexing work.
+        emit_event(ev_sink, wake_w, WorkerEvent.TranscriptLoaded {
+            seq,
+            session_id: session.id.clone(),
+            result: move result,
+        })
+        let stamp = FileStamp { mtime_ns: session.source_mtime_ns, size: session.source_size }
+        if !messages.is_empty() && indexed.lookup(session.id) != .Some(stamp) {
+            let doc = search_document_from_transcript(session, TranscriptResult { messages })
+            if scan_sink.try_send(ScanCmd.IndexDoc { doc }) is .Ok(()) {
+                if indexed.len() >= 256u64 { indexed.clear() }
+                indexed.insert(session.id.clone(), stamp)
             }
         }
     }

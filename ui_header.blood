@@ -9,7 +9,7 @@ priv const CONTROL_PT: f32 = 28.0
 priv const CONTROL_GAP_PT: f32 = 8.0
 
 // Popovers hang 4 pt under their button, right edges flush with it.
-priv const POPOVER_TOP_PT: f32 = TITLEBAR_H_PT + (CONTROL_ROW_H_PT + CONTROL_PT) * 0.5 + 4.0
+priv const POPOVER_TOP_PT: f32 = DETAIL_HEADER_TOP_PT + (CONTROL_ROW_H_PT + CONTROL_PT) * 0.5 + 4.0
 priv const MORE_RIGHT_PT: f32 = BAR_INSET_R_PT
 priv const INFO_RIGHT_PT: f32 = BAR_INSET_R_PT + CONTROL_PT + CONTROL_GAP_PT
 priv const EDGE_INSET_PT: f32 = 16.0
@@ -73,7 +73,7 @@ fn draw_detail_header(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
     let s = state.sessions[sess_ix]
     let title_st = v.style(ui.Style { font: ty_ui_semi(), color: .Some(tk_ink()) })
     let meta_st = v.style(ui.Style { font: ty_meta(), color: .Some(tk_ink_3()) })
-    let folder = if sess_ix < state.displays.len() { state.displays[sess_ix].repo_name } else { "" }
+    let folder = session_folder(s)
     let model = match s.model {
         .Some(m) => m,
         .None => "",
@@ -84,7 +84,7 @@ fn draw_detail_header(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
         h: .Fixed { pt: HEADER_H_PT }
         gap: 12.0
         align: .Center
-        pad: ui.Insets { left: BAR_INSET_L_PT, top: TITLEBAR_H_PT, right: BAR_INSET_R_PT, bottom: HEADER_H_PT - TITLEBAR_H_PT - CONTROL_ROW_H_PT }
+        pad: ui.Insets { left: BAR_INSET_L_PT, top: DETAIL_HEADER_TOP_PT, right: BAR_INSET_R_PT, bottom: HEADER_H_PT - DETAIL_HEADER_TOP_PT - CONTROL_ROW_H_PT }
     }, |mut v| {
         draw_provider_logo(state.logos, s.provider, mut v, "hdr-logo", 20.0)
 

@@ -47,11 +47,12 @@ struct ProviderScanOutcome {
 }
 
 pub fn scan_sessions_incremental(
-    cached_sessions: [AgentSession],
+    move cached_sessions: Vec<AgentSession>,
     cached_watermarks: Map<str, FileStamp>,
 ) -> IncrementalScanResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Sqlite } {
     let home = home_directory()
     let execs = resolve_all_executables()
+    let cached_len = cached_sessions.len()
 
     let cached_claude = Vec.new<AgentSession>()
     let cached_codex = Vec.new<AgentSession>()
@@ -61,8 +62,13 @@ pub fn scan_sessions_incremental(
     let cached_cmd = Vec.new<AgentSession>()
     let cached_grok = Vec.new<AgentSession>()
 
-    for i in 0..cached_sessions.len() {
-        let s = cached_sessions[i].clone()
+    loop {
+        let item: Option<AgentSession> = try {
+            Option<AgentSession>.Some(cached_sessions.pop()?)
+        } catch {
+            std.NotFound {} => .None
+        }
+        let .Some(s) = move item else { break }
         match s.provider {
             AgentProvider.Claude => cached_claude.push(move s),
             AgentProvider.Codex => cached_codex.push(move s),
@@ -77,7 +83,7 @@ pub fn scan_sessions_incremental(
     let codex_wm = cached_watermarks.lookup("codex_db")
     let opencode_wm = cached_watermarks.lookup("opencode_db")
 
-    let (r_claude, r_codex, r_opencode, r_factory, r_pi, r_cmd, r_grok) = scope {
+    let (r_claude, r_codex, r_opencode, r_factory, r_pi, r_cmd, r_grok) = scope(max_concurrency = 2) {
         let t_claude = fork { scan_claude_incremental(home, execs.claude, cached_claude) }
         let t_codex = fork { scan_codex_incremental(home, execs.codex, cached_codex, codex_wm) }
         let t_opencode = fork { scan_opencode_incremental(home, execs.opencode, cached_opencode, opencode_wm) }
@@ -133,7 +139,7 @@ pub fn scan_sessions_incremental(
 
     let deduplicated = scan_deduplicate(move combined)
     let sorted = scan_sort_sessions(move deduplicated)
-    if !changed && sorted.len() != cached_sessions.len() {
+    if !changed && sorted.len() != cached_len {
         changed = true
     }
 
@@ -145,8 +151,7 @@ pub fn scan_sessions_incremental(
 }
 
 pub fn scan_sessions() -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Sqlite } {
-    let empty_cached = Vec.new<AgentSession>()
-    scan_sessions_incremental(empty_cached.view_of(), Map.new<str, FileStamp>()).sessions
+    scan_sessions_incremental(Vec.new<AgentSession>(), Map.new<str, FileStamp>()).sessions
 }
 
 pub fn scan_provider(provider: AgentProvider) -> Vec<AgentSession> needs { std.sys.Env, std.sys.Fs, Sqlite } {
@@ -415,13 +420,8 @@ fn scan_json_lines_head(path: str, max_lines: u64, max_bytes: u64) -> JsonLinesH
 
 fn scan_json_lines_tail(path: str, max_bytes: u64) -> Vec<std.json.Value> needs { std.sys.Fs } {
     let out = Vec.new<std.json.Value>()
-    let .Some(tail) = read_file_tail_lines(path, max_bytes) else { return out }
-    let data: [u8] = tail.text
-    let start: u64 = 0u64
-    for i in 0u64..=data.len() {
-        if i < data.len() && data[i] != '\n' { continue }
-        if i > start && json_parse(data[start..i]) is .Some(value) && value.is_object() { out.push(move value) }
-        start = i + 1u64
+    let _ = each_line_at_end(path, max_bytes) { line =>
+        if json_parse_line(line) is .Some(value) && value.is_object() { out.push(move value) }
     }
     out
 }

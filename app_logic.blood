@@ -2,8 +2,7 @@ namespace catchword
 
 // Pure state helpers shared by the UI and worker layers.
 
-priv const DISPLAY_TITLE_MAX_CHARS: u64 = 64u64
-priv const DISPLAY_DIR_MAX_CHARS: u64 = 48u64
+priv const ROW_TITLE_MAX_CHARS: u64 = 64u64
 
 pub fn provider_index(p: AgentProvider) -> u64 {
     match p {
@@ -119,7 +118,7 @@ pub fn haystack_matches_tokens(haystack: str, tokens: [str]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Precomputed per-session display & O(1) lookup helpers
+// What a row of the list says. Worked out when it is drawn: few rows are on screen at a time.
 // ---------------------------------------------------------------------------
 
 // Single-pass whitespace-collapsing title formatter capped at `max_chars` codepoints.
@@ -176,185 +175,22 @@ priv fn format_title_display(s: str, max_chars: u64) -> str {
     text
 }
 
-priv fn middle_truncate_display(s: str, max_chars: u64) -> str {
-    let count = char_count(s)
-    if count <= max_chars || max_chars <= 3u64 { return s.clone() }
-    let avail = max_chars - 3u64
-    let head_chars = avail / 2u64
-    let tail_chars = avail - head_chars
-    let head_b = char_boundary_at(s, head_chars)
-    let tail_start = char_boundary_at(s, count - tail_chars)
-    let sb: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(head_b + 3u64 + (sb.len() - tail_start))
-    out.push_bytes(sb[0..head_b])
-    out.push_str("...")
-    out.push_bytes(sb[tail_start..sb.len()])
-    std.text.from_utf8_lossy(out.view_of())
-}
+pub fn session_row_title(s: AgentSession) -> str { format_title_display(s.title, ROW_TITLE_MAX_CHARS) }
 
-priv fn format_short_dir(dir: str, max_chars: u64) -> str {
-    if dir.is_empty() { return "" }
-    let display = if dir.starts_with("/Users/") {
-        let rest = dir[7u64..]
-        let slash_opt: Option<u64> = try {
-            Option<u64>.Some(std.text.find_from(rest, "/", 0u64)?)
-        } catch {
-            std.NotFound {} => .None
-        }
-        match slash_opt {
-            .Some(ix) => {
-                let tail = rest[ix..]
-                if tail.len() > 0u64 { "~${tail}" } else { "~" }
-            }
-            .None => "~",
-        }
-    } else {
-        dir.clone()
-    }
-    middle_truncate_display(display, max_chars)
-}
-
-priv fn format_msg_label(count: Option<i64>) -> str {
-    match count {
-        .Some(n) if n > 0i64 => {
-            let out = ""
-            std.text.push_i64(mut out, n)
-            out
-        }
-        _ => "",
+// Empty when the session has no folder.
+pub fn session_folder(s: AgentSession) -> str {
+    match s.working_directory {
+        .Some(dir) if !dir.is_empty() => repo_basename(dir)
+        _ => ""
     }
 }
 
-pub fn build_session_displays(sessions: [AgentSession], now_ns: i64, tz_offset_s: i64) -> Vec<SessionDisplay> {
-    let n = sessions.len()
-    let out = Vec.with_capacity<SessionDisplay>(n)
-    let now_ts = std.time.Timestamp { ns: now_ns }
-    for i in 0..n {
-        let s = sessions[i]
-        let title_display = format_title_display(s.title, DISPLAY_TITLE_MAX_CHARS)
-        let repo_name = match s.working_directory {
-            .Some(dir) if !dir.is_empty() => repo_basename(dir),
-            _ => "",
-        }
-        let short_dir = match s.working_directory {
-            .Some(dir) if !dir.is_empty() => format_short_dir(dir, DISPLAY_DIR_MAX_CHARS),
-            _ => "",
-        }
-        let msg_label = format_msg_label(s.message_count)
-        let time_label = match s.last_updated {
-            .Some(ts) => format_relative_compact(ts, now_ts, tz_offset_s),
-            .None => "",
-        }
-        let haystack_lower = session_haystack(s)
-        out.push(SessionDisplay {
-            title_display,
-            repo_name,
-            short_dir,
-            msg_label,
-            time_label,
-            haystack_lower,
-        })
+// Empty when the session has no date.
+pub fn session_age(s: AgentSession, now_ns: i64, tz_offset_s: i64) -> str {
+    match s.last_updated {
+        .Some(at) => format_relative_compact(at, std.time.Timestamp { ns: now_ns }, tz_offset_s)
+        .None => ""
     }
-    out
-}
-
-pub fn refresh_display_times(sessions: [AgentSession], mut displays: Vec<SessionDisplay>, now_ns: i64, tz_offset_s: i64) {
-    let now_ts = std.time.Timestamp { ns: now_ns }
-    let n = if sessions.len() < displays.len() { sessions.len() } else { displays.len() }
-    for i in 0..n {
-        displays[i].time_label = match sessions[i].last_updated {
-            .Some(ts) => format_relative_compact(ts, now_ts, tz_offset_s),
-            .None => "",
-        }
-    }
-}
-
-pub fn build_session_id_map(sessions: [AgentSession]) -> Map<str, u64> {
-    let n = sessions.len()
-    let map = Map.with_capacity<str, u64>(n)
-    for i in 0..n {
-        if !map.contains(sessions[i].id) {
-            map.insert(sessions[i].id.clone(), i)
-        }
-    }
-    map
-}
-
-// Fast keystroke filter: uses precomputed `displays[i].haystack_lower` with zero
-// per-session string allocations and merges `transcript_hits` in O(H) via
-// `id_map` + a `seen` bitset.
-pub fn visible_session_indices_fast(
-    sessions: [AgentSession],
-    displays: [SessionDisplay],
-    id_map: Map<str, u64>,
-    provider_filter: Option<AgentProvider>,
-    query: str,
-    transcript_hits: [TranscriptSearchHit],
-) -> Vec<u64> {
-    let n = sessions.len()
-    let out = Vec.with_capacity<u64>(n)
-    let trimmed = std.text.trim(query)
-    if trimmed.is_empty() {
-        match provider_filter {
-            .None => {
-                for i in 0..n { out.push(i) }
-            }
-            .Some(want) => {
-                for i in 0..n {
-                    if sessions[i].provider == want { out.push(i) }
-                }
-            }
-        }
-        return out
-    }
-    let tokens = query_tokens(trimmed)
-    let tok_view = tokens.view_of()
-    let has_tokens = tok_view.len() > 0u64
-    let normalized_query = if has_tokens { "" } else { ascii_lower(trimmed) }
-    let has_hits = transcript_hits.len() > 0u64
-    let seen = Vec.new<bool>()
-    if has_hits {
-        seen = Vec.with_capacity<bool>(n)
-        for _ in 0..n { seen.push(false) }
-    }
-    let disp_len = displays.len()
-    for i in 0..n {
-        if provider_filter is .Some(want) {
-            if sessions[i].provider != want { continue }
-        }
-        let matched = if i < disp_len {
-            if has_tokens {
-                haystack_matches_tokens(displays[i].haystack_lower, tok_view)
-            } else {
-                displays[i].haystack_lower.contains(normalized_query)
-            }
-        } else {
-            let haystack = session_haystack(sessions[i])
-            if has_tokens {
-                haystack_matches_tokens(haystack, tok_view)
-            } else {
-                haystack.contains(normalized_query)
-            }
-        }
-        if matched {
-            out.push(i)
-            if has_hits { seen[i] = true }
-        }
-    }
-    if has_hits {
-        for h in 0..transcript_hits.len() {
-            if id_map.lookup(transcript_hits[h].session_id) is .Some(idx) {
-                if idx < n && !seen[idx] {
-                    if provider_filter is .Some(want) {
-                        if sessions[idx].provider != want { continue }
-                    }
-                    seen[idx] = true
-                    out.push(idx)
-                }
-            }
-        }
-    }
-    out
 }
 
 // Computes the visible session indices for the current provider filter and query.
@@ -405,6 +241,13 @@ pub fn visible_session_indices(
     out
 }
 
+pub fn session_index(sessions: [AgentSession], id: str) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
 pub fn snippet_map(hits: [TranscriptSearchHit]) -> Map<str, str> {
     let map = Map.with_capacity<str, str>(hits.len())
     for i in 0..hits.len() {
@@ -440,69 +283,15 @@ pub fn command_preview(s: AgentSession) -> str {
     }
 }
 
-test "precomputed displays, refresh_display_times, and fast filtering" {
+test "what a row says" {
     let now_ns = 1_700_000_000_000_000_000i64
-    let s1 = AgentSession.new(AgentProvider.Claude, "a1", "  Fix\n\tGhostty   launcher  ", "/tmp/a.jsonl")
-    s1.working_directory = .Some("/Users/dev/Developer/session-finder")
-    s1.model = .Some("claude-opus")
-    s1.message_count = .Some(16i64)
-    s1.last_updated = .Some(std.time.Timestamp { ns: now_ns - 120_000_000_000i64 })
+    let s = AgentSession.new(AgentProvider.Claude, "a1", "  Fix\n\tGhostty   launcher  ", "/tmp/a.jsonl")
+    assert session_row_title(s) == "Fix Ghostty launcher"
+    assert session_folder(s) == "" && session_age(s, now_ns, 0i64) == ""
 
-    let s2 = AgentSession.new(AgentProvider.Codex, "b2", "Database tuning", "/tmp/b.jsonl")
-    s2.working_directory = .Some("/Users/dev/other")
-    s2.message_count = .Some(0i64)
-    s2.last_updated = .Some(std.time.Timestamp { ns: now_ns - 7_200_000_000_000i64 })
-
-    let sessions = Vec.new<AgentSession>()
-    sessions.push(s1.clone())
-    sessions.push(s2.clone())
-
-    let displays = build_session_displays(sessions.view_of(), now_ns, 0i64)
-    assert displays.len() == 2u64
-    assert displays[0].title_display == "Fix Ghostty launcher"
-    assert displays[0].repo_name == "session-finder"
-    assert displays[0].short_dir == "~/Developer/session-finder"
-    assert displays[0].msg_label == "16"
-    assert displays[0].time_label == "2m"
-    assert displays[0].haystack_lower.contains("ghostty")
-    assert displays[0].haystack_lower.contains("claude-opus")
-
-    assert displays[1].msg_label == ""
-    assert displays[1].time_label == "2h"
-
-    refresh_display_times(sessions.view_of(), mut displays, now_ns + 180_000_000_000i64, 0i64)
-    assert displays[0].time_label == "5m"
-
-    let id_map = build_session_id_map(sessions.view_of())
-    assert id_map.lookup(s1.id) == .Some(0u64)
-    assert id_map.lookup(s2.id) == .Some(1u64)
-
-    let hits = Vec.new<TranscriptSearchHit>()
-    hits.push(TranscriptSearchHit { session_id: s1.id.clone(), snippet: .Some("dup hit") })
-    hits.push(TranscriptSearchHit { session_id: s2.id.clone(), snippet: .Some("transcript match") })
-
-    // Metadata match on s1 + deduplicated O(H) transcript hit merge on s2.
-    let vis = visible_session_indices_fast(
-        sessions.view_of(),
-        displays.view_of(),
-        id_map,
-        .None,
-        "ghostty",
-        hits.view_of(),
-    )
-    assert vis.len() == 2u64
-    assert vis[0] == 0u64
-    assert vis[1] == 1u64
-
-    // Provider filter still applies to transcript hits.
-    let claude_only = visible_session_indices_fast(
-        sessions.view_of(),
-        displays.view_of(),
-        id_map,
-        .Some(AgentProvider.Claude),
-        "ghostty",
-        hits.view_of(),
-    )
-    assert claude_only.len() == 1u64
-    assert claude_only[0] == 0u64
+    s.working_directory = .Some("/Users/dev/Developer/session-finder")
+    s.last_updated = .Some(std.time.Timestamp { ns: now_ns - 120_000_000_000i64 })
+    assert session_folder(s) == "session-finder"
+    assert session_age(s, now_ns, 0i64) == "2m"
+    assert session_age(s, now_ns + 180_000_000_000i64, 0i64) == "5m"
 }

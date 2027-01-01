@@ -163,17 +163,6 @@ pub fn AgentSession.new(
     }
 }
 
-// Precomputed per-session display & search strings so draw() and keystroke filtering
-// perform zero per-row allocations.
-pub struct SessionDisplay {
-    pub title_display: str
-    pub repo_name: str
-    pub short_dir: str
-    pub msg_label: str
-    pub time_label: str
-    pub haystack_lower: str
-}
-
 @derive(Copy, Eq, Hash, Show)
 pub struct FileStamp {
     pub mtime_ns: i64 = 0i64

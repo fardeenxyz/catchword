@@ -429,7 +429,6 @@ priv fn draw_session_list(state: AppState, searching: bool, mut v: ui.View<Msg>)
     let tokens = if searching { query_tokens(state.query) } else { Vec.new<str>() }
     let n_rows = state.visible.len()
     let n_sess = state.sessions.len()
-    let n_disp = state.displays.len()
 
     v.list("session-list", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
         for row_i in at.first..at.end {
@@ -437,9 +436,10 @@ priv fn draw_session_list(state: AppState, searching: bool, mut v: ui.View<Msg>)
             v.col_ix(row_i, ui.Box { w: .Fill, h: .Hug, style: wrap }, |mut v| {
                 if row_i >= n_rows { return }
                 let sess_ix = state.visible[row_i]
-                if sess_ix >= n_sess || sess_ix >= n_disp { return }
+                if sess_ix >= n_sess { return }
                 let sess = state.sessions[sess_ix]
-                let disp = state.displays[sess_ix]
+                let folder = session_folder(sess)
+                let age = session_age(sess, state.now_ns, state.tz_offset_s)
                 let selected = state.selected_index is .Some(six) && six == sess_ix
 
                 // The heading sits inside the first row of its group, so list rows stay 1:1 with
@@ -459,16 +459,13 @@ priv fn draw_session_list(state: AppState, searching: bool, mut v: ui.View<Msg>)
                 }, |mut v| {
                     draw_provider_logo(state.logos, sess.provider, mut v, "logo", ROW_LOGO_PT)
                     v.col("text", ui.Box { w: .Fill, h: .Hug, gap: LINE_GAP_PT }, |mut v| {
-                        v.text_box("title", disp.title_display, .Fill, .Fixed { pt: LINE_TITLE_PT }, rs.title)
+                        v.text_box("title", session_row_title(sess), .Fill, .Fixed { pt: LINE_TITLE_PT }, rs.title)
                         v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: LINE_META_PT }, gap: 8.0 }, |mut v| {
                             // Without a folder the row names its tool, so the line is never blank.
-                            if disp.repo_name.is_empty() {
-                                v.text_box("folder", sess.provider.display_name(), .Fill, .Fixed { pt: LINE_META_PT }, rs.folder)
-                            } else {
-                                v.text_box("folder", disp.repo_name, .Fill, .Fixed { pt: LINE_META_PT }, rs.folder)
-                            }
-                            if !disp.time_label.is_empty() {
-                                v.text_box("time", disp.time_label, .Hug, .Fixed { pt: LINE_META_PT }, if selected { rs.time_selected } else { rs.time })
+                            v.text_box("folder", if folder.is_empty() { sess.provider.display_name() } else { folder },
+                                .Fill, .Fixed { pt: LINE_META_PT }, rs.folder)
+                            if !age.is_empty() {
+                                v.text_box("time", age, .Hug, .Fixed { pt: LINE_META_PT }, if selected { rs.time_selected } else { rs.time })
                             }
                         })
                         if searching && state.snippets.get_view(sess.id) is .Some(sn) {

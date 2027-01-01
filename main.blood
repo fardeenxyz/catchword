@@ -14,12 +14,13 @@ fn shell(s: AppState, mut sh: ui.app.Shell<u64, Msg>) {
             min: .Some(ui.Size { w: 1020.0, h: 680.0 })
         }
         theme: ui.tokens.Theme.Dark
+        capacity: 416u64
     })
     sh.on_change(|info: ui.WindowInfo| Msg.WindowResized { w: info.w, h: info.h })
     if s.wake_r_raw >= 0i32 {
         sh.fd(s.wake_r_raw, Msg.WorkerEvents)
     }
-    sh.every("clock", std.time.millis(60_000i64), Msg.ClockTick)
+    if !s.away { sh.every("clock", std.time.millis(60_000i64), Msg.ClockTick) }
     if !s.toasts.is_empty() {
         sh.every("toast", std.time.millis(250i64), Msg.ToastTick)
     }
@@ -38,7 +39,10 @@ pub fn main() -> u8 {
         ui.WindowHost,
         std.tasks.PoolTasks,
         Sqlite,
+        Cocoa,
     } {
+        // Four persistent worker lanes; extra pool threads only reserve 1 MiB arenas.
+        let _ = Cocoa.set_process_env(c"BLOOD_THREADS", c"4", 1)
         let (wake_r, wake_w) = try {
             std.sys.Unix.pair_nonblocking()?
         } catch {
@@ -105,18 +109,33 @@ pub fn main() -> u8 {
                 action_worker(action_ch, ev_sink, wake_w_raw)
             }
 
+            let idle = IdleFrames {}
+            let capped = false
             while r.next(mut state, shell, draw, |mut s, move msg, mut cmds| {
                 on(mut s, move msg, mut cmds, scan_sink, tr_sink, search_sink, action_sink, events_ch)
             }) {
+                if !capped {
+                    cap_frame_count()
+                    capped = true
+                }
                 if r.find_slot(0u64) is .Some(slot_ix) {
+                    let draws = false
                     if move r.take_slot(slot_ix) is .Some(lw) {
                         if !state.logos.uploaded {
                             state.logos = upload_provider_logos(mut lw.sh)
                             lw.session.invalidate()
                         }
                         if settle_lists(mut state, mut lw.session) { r.wake_now() }
+                        let away = out_of_sight()
+                        if state.away && !away {
+                            state.now_ns = std.time.wall_ns()
+                            lw.session.invalidate()
+                        }
+                        state.away = away
+                        draws = lw.session.has_work() || lw.sh.has_pending_submit()
                         r.restore_slot(slot_ix, move lw)
                     }
+                    r.set_idle_wait_ms(idle.turn(r.now_ns(), draws, state.away))
                 }
             }
 
