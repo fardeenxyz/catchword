@@ -322,19 +322,16 @@ priv fn dispatch_open_target(
     target: OpenTarget,
     action_sink: std.sync.Sink<ActionCmd>,
 ) {
-    match target {
-        OpenTarget.Ghostty => {
-            if selected_resume_command(s) is .Some(cmd) {
-                dispatch_action(ActionCmd.ResumeTab { command: move cmd }, action_sink)
-            }
+    if target.is_terminal() {
+        if selected_resume_command(s) is .Some(cmd) {
+            dispatch_action(ActionCmd.ResumeTab { target, command: move cmd }, action_sink)
         }
-        _ => {
-            let folder = ""
-            if s.selected_index is .Some(ix) && ix < s.sessions.len() {
-                if s.sessions[ix].working_directory is .Some(dir) { folder = dir.clone() }
-            }
-            dispatch_action(ActionCmd.OpenInApp { target, folder: move folder }, action_sink)
+    } else {
+        let folder = ""
+        if s.selected_index is .Some(ix) && ix < s.sessions.len() {
+            if s.sessions[ix].working_directory is .Some(dir) { folder = dir.clone() }
         }
+        dispatch_action(ActionCmd.OpenInApp { target, folder: move folder }, action_sink)
     }
 }
 
@@ -539,8 +536,10 @@ pub fn on(
         }
         Msg.OpenInTarget { target } => {
             s.resume_menu_open = false
-            s.preferred_target = target
-            dispatch_action(ActionCmd.SavePreferredTarget { target }, action_sink)
+            if target.is_terminal() {
+                s.preferred_target = target
+                dispatch_action(ActionCmd.SavePreferredTarget { target }, action_sink)
+            }
             dispatch_open_target(s, target, action_sink)
         }
         Msg.ToggleActionsMenu => {
@@ -554,7 +553,7 @@ pub fn on(
             s.actions_menu.close()
             if ix == ACTION_IX_RESUME_WINDOW {
                 if selected_resume_command(s) is .Some(cmd) {
-                    dispatch_action(ActionCmd.ResumeWindow { command: move cmd }, action_sink)
+                    dispatch_action(ActionCmd.ResumeWindow { target: s.preferred_target, command: move cmd }, action_sink)
                 }
             } else if ix == ACTION_IX_COPY_COMMAND {
                 if selected_resume_command(s) is .Some(cmd) {
@@ -573,13 +572,13 @@ pub fn on(
         Msg.ResumeTab => {
             s.actions_menu.close()
             if selected_resume_command(s) is .Some(cmd) {
-                dispatch_action(ActionCmd.ResumeTab { command: move cmd }, action_sink)
+                dispatch_action(ActionCmd.ResumeTab { target: s.preferred_target, command: move cmd }, action_sink)
             }
         }
         Msg.ResumeWindow => {
             s.actions_menu.close()
             if selected_resume_command(s) is .Some(cmd) {
-                dispatch_action(ActionCmd.ResumeWindow { command: move cmd }, action_sink)
+                dispatch_action(ActionCmd.ResumeWindow { target: s.preferred_target, command: move cmd }, action_sink)
             }
         }
         Msg.CopyCommand => {

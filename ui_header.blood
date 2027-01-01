@@ -36,25 +36,28 @@ priv fn draw_bar_hairline(mut v: ui.View<Msg>) {
 }
 
 priv fn session_can_resume(state: AppState, s: AgentSession) -> bool {
-    s.resume_command is .Some(_) && state.ghostty_available
+    s.resume_command is .Some(_) && (state.ghostty_available || state.rex_available)
+}
+
+priv fn effective_terminal(state: AppState) -> OpenTarget {
+    if state.preferred_target == OpenTarget.Rex && state.rex_available {
+        return OpenTarget.Rex
+    }
+    if state.ghostty_available { return OpenTarget.Ghostty }
+    if state.rex_available { return OpenTarget.Rex }
+    OpenTarget.Ghostty
 }
 
 priv fn primary_target_enabled(state: AppState, s: AgentSession) -> bool {
-    match state.preferred_target {
-        OpenTarget.Ghostty => session_can_resume(state, s),
-        target => target_installed(state, target),
-    }
+    session_can_resume(state, s)
 }
 
 priv fn primary_target_note(state: AppState, s: AgentSession) -> str {
-    match state.preferred_target {
-        OpenTarget.Ghostty => resume_note(state, s),
-        target => "${target.label()} not installed",
-    }
+    resume_note(state, s)
 }
 
 priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, why_not: str) {
-    let target = state.preferred_target
+    let target = effective_terminal(state)
     let wrap_st = v.style(ui.Style {
         bg: .Some(if enabled { tk_primary() } else { tk_raised() })
         radius: RADIUS_ROW_PT
@@ -84,7 +87,6 @@ priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, 
         color: .Some(if enabled { tk_primary_ink() } else { tk_ink_3() })
     })
     let icon_ink = if enabled { tk_primary_ink() } else { tk_ink_3() }
-    let btn_label = if target == OpenTarget.Ghostty { "Resume" } else { "Open" }
 
     v.row("btn-resume-split", ui.Box {
         w: .Hug
@@ -105,11 +107,11 @@ priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, 
             if icon is .Some(img_id) {
                 v.image_styled("res-ic", ui.Size { w: 14.0, h: 14.0 }, img_id, ui.StyleId.none())
             }
-            v.text("res-lbl", btn_label, label_st)
+            v.text("res-lbl", "Resume", label_st)
         })
         if enabled {
-            v.on_click(Msg.ResumePrimary)
-            v.describe_label("${btn_label} in ${target.label()}")
+            v.on_click(Msg.ResumeTab)
+            v.describe_label("Resume in ${target.label()}")
         } else {
             v.describe(ui.DISABLED, why_not)
         }
@@ -126,7 +128,7 @@ priv fn draw_resume_button(state: AppState, mut v: ui.View<Msg>, enabled: bool, 
             v.system_symbol("ic", "chevron.down", 12.0, 10.0, 1u8, ui.IconTint.Color { color: icon_ink })
         })
         v.on_click(Msg.ToggleResumeMenu)
-        v.describe_label("Open in another app")
+        v.describe_label("Choose terminal or open folder")
     })
 }
 
@@ -568,8 +570,20 @@ priv fn target_installed(state: AppState, target: OpenTarget) -> bool {
 }
 
 priv fn draw_resume_menu(state: AppState, mut v: ui.View<Msg>, s: AgentSession) {
-    draw_popover(mut v, "resume-menu", "Open with", RESUME_RIGHT_PT, RESUME_MENU_W_PT, ui.Insets.all(4.0), Msg.CloseResumeMenu, |mut v| {
+    let active = effective_terminal(state)
+    let has_folder = match s.working_directory {
+        .Some(dir) => !dir.is_empty(),
+        .None => false,
+    }
+    let has_cmd = s.resume_command is .Some(_)
+
+    draw_popover(mut v, "resume-menu", "Resume or open folder", RESUME_RIGHT_PT, RESUME_MENU_W_PT, ui.Insets.all(4.0), Msg.CloseResumeMenu, |mut v| {
         let row_pad = ui.Insets.xy(8.0, 0.0)
+        let hdr_st = v.style(ui.Style {
+            font: ty_meta()
+            color: .Some(tk_ink_3())
+            pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 2.0 }
+        })
         let row_st = v.style(ui.Style {
             hover_bg: .Some(tk_control_press())
             pressed_bg: .Some(tk_outline())
@@ -583,22 +597,17 @@ priv fn draw_resume_menu(state: AppState, mut v: ui.View<Msg>, s: AgentSession) 
         let sep_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
         let line_st = v.style(ui.Style { bg: .Some(tk_outline()) })
 
-        let targets: [OpenTarget; 4] = [OpenTarget.Ghostty, OpenTarget.Cursor, OpenTarget.Rex, OpenTarget.Zed]
-        for i in 0u64..4u64 {
-            let target = targets[i]
-            let enabled = match target {
-                OpenTarget.Ghostty => session_can_resume(state, s),
-                _ => target_installed(state, target),
-            }
-            if i == 1u64 {
-                v.col("sep-apps", ui.Box { w: .Fill, h: .Hug, style: sep_st }, |mut v| {
-                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
-                })
-            }
+        v.text("hdr-resume", "Resume in", hdr_st)
+        let terminals: [OpenTarget; 2] = [OpenTarget.Ghostty, OpenTarget.Rex]
+        for i in 0u64..2u64 {
+            let target = terminals[i]
+            let installed = target_installed(state, target)
+            let enabled = installed && has_cmd
+            let is_active = target == active
             v.row_ix(i, ui.Box {
                 w: .Fill
                 h: .Fixed { pt: CONTROL_PT }
-                gap: 9.0
+                gap: 8.0
                 align: .Center
                 style: if enabled { row_st } else { row_off_st }
             }, |mut v| {
@@ -608,17 +617,52 @@ priv fn draw_resume_menu(state: AppState, mut v: ui.View<Msg>, s: AgentSession) 
                     v.spacer("ic", .Fixed { pt: 15.0 }, .Fixed { pt: 15.0 })
                 }
                 v.text_box("label", target.label(), .Fill, .Hug, if enabled { label_st } else { label_off_st })
-                if target == state.preferred_target {
-                    v.system_symbol("check", "checkmark", 11.0, 11.0, 1u8, ui.IconTint.Color { color: tk_ink_2() })
-                } else if target == OpenTarget.Ghostty {
+                if is_active {
+                    v.system_symbol("check", "checkmark", 10.0, 10.0, 1u8, ui.IconTint.Color { color: tk_ink_2() })
                     v.text("keys", "⌘↩", keys_st)
                 }
             })
             if enabled {
                 v.on_click(Msg.OpenInTarget { target })
-                v.describe_label("Open in ${target.label()}")
-            } else {
+                v.describe_label("Resume in ${target.label()}")
+            } else if !installed {
                 v.describe(ui.DISABLED, "${target.label()} not installed")
+            } else {
+                v.describe(ui.DISABLED, "This session can't be resumed.")
+            }
+        }
+
+        v.col("sep-apps", ui.Box { w: .Fill, h: .Hug, style: sep_st }, |mut v| {
+            v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+        })
+
+        v.text("hdr-folder", "Open folder in", hdr_st)
+        let editors: [OpenTarget; 2] = [OpenTarget.Cursor, OpenTarget.Zed]
+        for i in 0u64..2u64 {
+            let target = editors[i]
+            let installed = target_installed(state, target)
+            let enabled = installed && has_folder
+            v.row_ix(i + 2u64, ui.Box {
+                w: .Fill
+                h: .Fixed { pt: CONTROL_PT }
+                gap: 8.0
+                align: .Center
+                style: if enabled { row_st } else { row_off_st }
+            }, |mut v| {
+                if state.launch_logos.for_target(target) is .Some(img_id) {
+                    v.image_styled("ic", ui.Size { w: 15.0, h: 15.0 }, img_id, ui.StyleId.none())
+                } else {
+                    v.spacer("ic", .Fixed { pt: 15.0 }, .Fixed { pt: 15.0 })
+                }
+                v.text_box("label", target.label(), .Fill, .Hug, if enabled { label_st } else { label_off_st })
+            })
+            if enabled {
+                v.on_click(Msg.OpenInTarget { target })
+                v.describe_label("Open folder in ${target.label()}")
+            } else if !installed {
+                v.describe(ui.DISABLED, "${target.label()} not installed")
+            } else {
+                v.describe(ui.DISABLED, "This session has no folder.")
             }
         }
     })

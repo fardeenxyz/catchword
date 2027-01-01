@@ -33,8 +33,8 @@ pub enum SearchCmd {
 }
 
 pub enum ActionCmd {
-    ResumeTab { command: str }
-    ResumeWindow { command: str }
+    ResumeTab { target: OpenTarget, command: str }
+    ResumeWindow { target: OpenTarget, command: str }
     OpenInApp { target: OpenTarget, folder: str }
     SavePreferredTarget { target: OpenTarget }
     RevealSource { path: str }
@@ -591,14 +591,14 @@ pub fn action_worker(
         let ok: Option<str> = .None
         let err: Option<str> = .None
         match move cmd {
-            ActionCmd.ResumeTab { command } => {
-                match launch_in_ghostty(command, GhosttyPlacement.ExistingWindowNewTab) {
+            ActionCmd.ResumeTab { target, command } => {
+                match launch_in_terminal(target, command, GhosttyPlacement.ExistingWindowNewTab) {
                     .Ok(()) => (),
                     .Err(e) => { err = .Some(e) }
                 }
             }
-            ActionCmd.ResumeWindow { command } => {
-                match launch_in_ghostty(command, GhosttyPlacement.NewWindow) {
+            ActionCmd.ResumeWindow { target, command } => {
+                match launch_in_terminal(target, command, GhosttyPlacement.NewWindow) {
                     .Ok(()) => (),
                     .Err(e) => { err = .Some(e) }
                 }

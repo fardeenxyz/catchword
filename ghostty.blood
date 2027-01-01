@@ -23,6 +23,13 @@ pub fn OpenTarget.label(t: OpenTarget) -> str {
     }
 }
 
+pub fn OpenTarget.is_terminal(t: OpenTarget) -> bool {
+    match t {
+        OpenTarget.Ghostty | OpenTarget.Rex => true,
+        OpenTarget.Cursor | OpenTarget.Zed => false,
+    }
+}
+
 pub fn OpenTarget.slug(t: OpenTarget) -> str {
     match t {
         OpenTarget.Ghostty => "ghostty",
@@ -34,20 +41,22 @@ pub fn OpenTarget.slug(t: OpenTarget) -> str {
 
 pub fn open_target_from_slug(raw: str) -> OpenTarget {
     match raw.trim() {
-        "cursor" => OpenTarget.Cursor,
         "rex" => OpenTarget.Rex,
-        "zed" => OpenTarget.Zed,
         _ => OpenTarget.Ghostty,
     }
 }
 
 test "open target slug round-trip" {
     assert open_target_from_slug(OpenTarget.Ghostty.slug()) == OpenTarget.Ghostty
-    assert open_target_from_slug(OpenTarget.Cursor.slug()) == OpenTarget.Cursor
     assert open_target_from_slug(OpenTarget.Rex.slug()) == OpenTarget.Rex
-    assert open_target_from_slug(OpenTarget.Zed.slug()) == OpenTarget.Zed
-    assert open_target_from_slug("  cursor\n") == OpenTarget.Cursor
+    assert open_target_from_slug("  rex\n") == OpenTarget.Rex
+    assert open_target_from_slug("cursor") == OpenTarget.Ghostty
+    assert open_target_from_slug("zed") == OpenTarget.Ghostty
     assert open_target_from_slug("unknown") == OpenTarget.Ghostty
+    assert OpenTarget.Ghostty.is_terminal()
+    assert OpenTarget.Rex.is_terminal()
+    assert !OpenTarget.Cursor.is_terminal()
+    assert !OpenTarget.Zed.is_terminal()
 }
 
 priv fn open_target_pref_path() -> str needs { std.sys.Env } {
@@ -230,6 +239,51 @@ fn run_checked(cmd: std.sys.Command, fallback: str) -> Result<(), str> needs { s
         },
     }
     outcome
+}
+
+priv fn rex_apple_script() -> str {
+    """
+on run argv
+  set placement to item 1 of argv
+  set resumeCommand to item 2 of argv
+
+  tell application id "com.superlogical.rex"
+    set useTab to false
+    if placement is "tab" then
+      set shown to current session
+      if shown is not missing value then set useTab to not (remote of shown)
+    end if
+    if useTab then
+      set target to run command resumeCommand in shown
+    else
+      set target to new session running resumeCommand
+    end if
+    show target
+    activate
+  end tell
+end run
+"""
+}
+
+pub fn launch_in_rex(command: str, placement: GhosttyPlacement) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !rex_installed() {
+        return .Err("Rex.app was not found. Install Rex or move it to /Applications.")
+    }
+    let script = rex_apple_script()
+    let cmd = std.sys.command("/usr/bin/osascript")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, ghostty_placement_arg(placement))
+    std.sys.arg(mut cmd, command)
+    run_checked(cmd, "Could not open Rex.")
+}
+
+pub fn launch_in_terminal(target: OpenTarget, command: str, placement: GhosttyPlacement) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match target {
+        OpenTarget.Rex => launch_in_rex(command, placement),
+        _ => launch_in_ghostty(command, placement),
+    }
 }
 
 pub fn launch_in_ghostty(command: str, placement: GhosttyPlacement) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
