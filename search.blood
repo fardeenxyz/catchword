@@ -7,7 +7,7 @@ namespace catchword
 // Blood app never depends on or modifies the Swift app's cache or database.
 
 priv const SEARCH_CATALOG_VERSION: i64 = 1i64
-priv const SEARCH_SCHEMA_VERSION: i64 = 4i64
+priv const SEARCH_SCHEMA_VERSION: i64 = 5i64
 priv const SEARCH_BODY_CHAR_LIMIT: u64 = 180_000u64
 priv const SEARCH_MIN_TOKEN_CHARS: u64 = 2u64
 priv const SEARCH_MAX_TOKENS: u64 = 8u64
@@ -101,6 +101,11 @@ priv fn search_ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fail
     let _ = db.exec("CREATE TABLE IF NOT EXISTS empty_sessions (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
     // Earlier versions did not keep track of those, so the ones without text are read again.
     let _ = db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0 WHERE session_id IN (SELECT session_id FROM session_search_documents WHERE body = '')")?
+    if version >= 3i64 {
+        // Until version 5, Claude chats were indexed with a second copy of most messages.
+        let _ = db.exec("DELETE FROM catalog_sessions WHERE provider = 'claude'")?
+        let _ = db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0 WHERE session_id LIKE 'claude|%'")?
+    }
     let _ = db.exec("PRAGMA user_version = ${SEARCH_SCHEMA_VERSION}")?
 }
 

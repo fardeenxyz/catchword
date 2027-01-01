@@ -652,6 +652,11 @@ struct ClaudeExtracted {
     model: Option<str>
 }
 
+// Whether a record is a message of the chat itself.
+fn is_claude_message(object: std.json.Value) -> bool {
+    scan_str_equals(object, "type", "user") || scan_str_equals(object, "type", "assistant")
+}
+
 fn extract_claude_fields(
     objects: [std.json.Value],
     initial_session_id: str,
@@ -678,9 +683,7 @@ fn extract_claude_fields(
         }
         updated = scan_max_date(updated, json_date(object, "timestamp"))
         updated = scan_max_date(updated, json_date(object, "updatedAt"))
-        if scan_str_equals(object, "type", "user") || scan_message_role_is(object, "user") {
-            message_count += 1i64
-        }
+        if scan_str_equals(object, "type", "user") { message_count += 1i64 }
     }
     if claude_named_title(objects) is .Some(name) { title_opt = .Some(name) }
 

@@ -8,6 +8,27 @@ pub fn chat_list_id() -> ui.Id {
     ui.key("root").child("shell").child("main").child("chat-wrap").child("chat-list")
 }
 
+// Gives both lists the row heights of the frame that was just laid out. True when another
+// frame is needed now rather than at the next event.
+//
+// A message is handled after its frame is drawn. By then that frame is out of date: its
+// heights can belong to rows that have since opened, closed or moved. Taken anyway, a closed
+// row would keep its open height and the rows below it would count as off screen.
+pub fn settle_lists(mut s: AppState, mut session: ui.Session<Msg>) -> bool {
+    if session.dirty { return true }
+    let changed = false
+    if session.scene.slab.laid.target.len() >= session.scene.slab.v.decl.len() {
+        if session.scene.slab.v.decl.find(sidebar_list_id()) is .Some(node) {
+            if s.sidebar_vlist.measured(session.scene.slab.v.decl, session.scene.slab.laid, node) { changed = true }
+        }
+        if session.scene.slab.v.decl.find(chat_list_id()) is .Some(node) {
+            if s.chat_vlist.measured(session.scene.slab.v.decl, session.scene.slab.laid, node) { changed = true }
+        }
+    }
+    if changed { session.invalidate() }
+    changed
+}
+
 // ---------------------------------------------------------------------------
 // Root View
 // ---------------------------------------------------------------------------

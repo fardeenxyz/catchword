@@ -1641,6 +1641,8 @@ priv fn tr_jsonl_pi_factory(mut out: Vec<TranscriptMessage>, object: std.json.Va
 }
 
 priv fn tr_jsonl_claude(mut out: Vec<TranscriptMessage>, object: std.json.Value, fallback_id: str) {
+    // Claude Code also logs what it sent to the model, as copies of the same messages.
+    if !is_claude_message(object) { return }
     let message = match object.get_view("message") {
         .Some(m) => m,
         .None => return,
@@ -2362,7 +2364,7 @@ test "both kinds of Command Code log show their chat" {
 test "more of a log is read when its end is one huge line" {
     provide { std.sys.MemFs } {
         let image = std.text.repeat("A", TR_JSONL_TAIL_BYTES + 10u64)
-        let log = "{\"message\":{\"role\":\"user\",\"content\":\"Look at this\"}}\n{\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"data\":\"${image}\"}]}}\n"
+        let log = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Look at this\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"data\":\"${image}\"}]}}\n"
         std.sys.Fs.write("/i.jsonl", std.bytes.of_str(log))?
         assert tr_read_jsonl("/i.jsonl", .Claude, TR_JSONL_TAIL_BYTES).messages.is_empty()
         assert tr_said(tr_load_jsonl("/i.jsonl", .Claude)) == "You: Look at this\n"
@@ -2436,5 +2438,20 @@ test "only a session that was read and has no reply counts as empty" {
             std.sys.Fs.write("/d.jsonl", std.bytes.of_str(log))?
             assert load_transcript(session.clone()).nothing_said == empty
         }
+    }
+}
+
+test "the copies Claude Code keeps of its requests are not shown" {
+    provide { std.sys.MemFs } {
+        let log = """
+{"type":"user","message":{"role":"user","content":"Hide them"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"On it."}]}}
+{"type":"api-request-blob","message":{"role":"user","content":"Hide them"}}
+{"type":"api-request-blob","message":{"role":"assistant","content":[{"type":"text","text":"On it."}]}}
+"""
+        std.sys.Fs.write("/c.jsonl", std.bytes.of_str(log))?
+        assert tr_said(tr_load_jsonl("/c.jsonl", .Claude)) == "You: Hide them\nAssistant: On it.\n"
+        let head = scan_json_lines_head("/c.jsonl", 40u64, 4096u64)
+        assert extract_claude_fields(head.objects.view_of(), "c", 0i64).message_count == 1i64
     }
 }

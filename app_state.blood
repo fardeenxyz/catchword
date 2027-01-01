@@ -380,6 +380,15 @@ priv fn drain_worker_events(
     }
 }
 
+// Opens or closes a group of tool calls.
+fn toggle_tool_group(mut s: AppState, id: str, item_ix: u64) {
+    if !s.expanded_tools.remove(id) { let _ = s.expanded_tools.insert(id.clone()) }
+    if item_ix < s.transcript.items.len() && item_ix < s.chat_vlist.len() {
+        let new_est = chat_item_est_height(s.transcript.items[item_ix], s.expanded_tools)
+        let _ = s.chat_vlist.resize(item_ix, new_est)
+    }
+}
+
 pub fn on(
     mut s: AppState,
     move msg: Msg,
@@ -490,17 +499,7 @@ pub fn on(
         Msg.ChatWheel { dy } => {
             let _ = s.chat_vlist.scroll_by(dy)
         }
-        Msg.ToggleToolGroup { id, item_ix } => {
-            if s.expanded_tools.contains(id) {
-                let _ = s.expanded_tools.remove(id)
-            } else {
-                let _ = s.expanded_tools.insert(id.clone())
-            }
-            if item_ix < s.transcript.items.len() && item_ix < s.chat_vlist.len() {
-                let new_est = chat_item_est_height(s.transcript.items[item_ix], s.expanded_tools)
-                let _ = s.chat_vlist.resize(item_ix, new_est)
-            }
-        }
+        Msg.ToggleToolGroup { id, item_ix } => toggle_tool_group(mut s, id, item_ix)
         Msg.ToggleDrawer => {
             s.actions_menu.close()
             s.drawer_open = !s.drawer_open

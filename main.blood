@@ -5,7 +5,7 @@ namespace catchword
 //   - Non-blocking Unix socket pair (`Shell.fd`) wakes UI only when workers emit events
 //   - 4 parallel background worker lanes (scanner, transcript, search, action)
 //   - One-time GPU upload of all 7 SVG provider brand logos via `Runner.take_slot`
-//   - Measured height feedback into `sidebar_vlist` and `chat_vlist` via `VList.measured`
+//   - Measured height feedback into both lists via `settle_lists`
 
 fn shell(s: AppState, mut sh: ui.app.Shell<u64, Msg>) {
     sh.window_with(0u64, APP_NAME, ui.app.WindowSpec {
@@ -87,9 +87,6 @@ pub fn main() -> u8 {
             wake_r_raw,
         }
 
-        let sb_list_id = sidebar_list_id()
-        let ch_list_id = chat_list_id()
-
         let r = ui.app.Runner.open<u64, Msg>()
         defer r.close()
 
@@ -112,35 +109,11 @@ pub fn main() -> u8 {
             }) {
                 if r.find_slot(0u64) is .Some(slot_ix) {
                     if move r.take_slot(slot_ix) is .Some(lw) {
-                        let dirty = false
                         if !state.logos.uploaded {
                             state.logos = upload_provider_logos(mut lw.sh)
-                            dirty = true
-                        }
-                        let has_laid = lw.session.scene.slab.laid.target.len() >= lw.session.scene.slab.v.decl.len()
-                        if has_laid {
-                            if lw.session.scene.slab.v.decl.find(sb_list_id) is .Some(node) {
-                                if state.sidebar_vlist.measured(
-                                    lw.session.scene.slab.v.decl,
-                                    lw.session.scene.slab.laid,
-                                    node,
-                                ) {
-                                    dirty = true
-                                }
-                            }
-                            if lw.session.scene.slab.v.decl.find(ch_list_id) is .Some(node) {
-                                if state.chat_vlist.measured(
-                                    lw.session.scene.slab.v.decl,
-                                    lw.session.scene.slab.laid,
-                                    node,
-                                ) {
-                                    dirty = true
-                                }
-                            }
-                        }
-                        if dirty {
                             lw.session.invalidate()
                         }
+                        if settle_lists(mut state, mut lw.session) { r.wake_now() }
                         r.restore_slot(slot_ix, move lw)
                     }
                 }
