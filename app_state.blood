@@ -176,6 +176,10 @@ priv fn scroll_sidebar_to_row(mut s: AppState, row: u64) {
 }
 
 pub fn recompute_visible(mut s: AppState) {
+    // A refresh can remove the active filter. Search misses should keep it.
+    if s.provider_filter is .Some(p) && s.counts[p.slot()] == 0u64 {
+        s.provider_filter = .None
+    }
     s.visible = visible_session_indices(s.sessions.view_of(), s.provider_filter, s.query, s.search_hits.view_of())
 }
 

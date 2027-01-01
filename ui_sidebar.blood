@@ -285,7 +285,7 @@ priv fn draw_search_box(state: AppState, mut v: ui.View<Msg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Provider filter: one strip of eight equal cells
+// Provider filter: All plus agents with sessions, in equal cells
 // ---------------------------------------------------------------------------
 
 priv fn draw_provider_filter(state: AppState, mut v: ui.View<Msg>) {
@@ -297,7 +297,6 @@ priv fn draw_provider_filter(state: AppState, mut v: ui.View<Msg>) {
         radius: RADIUS_ROW_PT
     }
     let idle_st = v.style(idle)
-    let dim_st = v.style(ui.Style { opacity: 0.35, ..idle })
     let active_st = v.style(ui.Style {
         bg: .Some(tk_selected())
         hover_bg: .Some(tk_selected())
@@ -320,11 +319,11 @@ priv fn draw_provider_filter(state: AppState, mut v: ui.View<Msg>) {
         v.describe_label("Show all sessions")
         v.describe(if none_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 
-        for i in 0..7u64 {
+        for i in 0..providers.len() {
             let p = providers[i]
+            if state.counts[p.slot()] == 0u64 { continue }
             let active = state.provider_filter is .Some(cur) && cur == p
-            let known_empty = state.catalog_loaded && state.counts[i] == 0u64
-            let st = if active { active_st } else if known_empty { dim_st } else { idle_st }
+            let st = if active { active_st } else { idle_st }
             v.row_ix(i, ui.Box { style: st, ..cell }, |mut v| {
                 draw_provider_logo(state.logos, p, mut v, "ic", 18.0)
             })
@@ -500,7 +499,7 @@ priv fn draw_empty_list(state: AppState, searching: bool, mut v: ui.View<Msg>) {
     let msg = if no_sessions && (state.scanning || !state.catalog_loaded) {
         "Looking for sessions on this Mac."
     } else if no_sessions {
-        "No sessions on this Mac yet. Start one in Claude Code, Codex or another tool above, then refresh."
+        "No sessions on this Mac yet. Start one in Claude Code, Codex or another supported agent, then refresh."
     } else if searching && state.search_loading {
         "Searching transcripts."
     } else if searching {

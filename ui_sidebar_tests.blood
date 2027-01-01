@@ -149,3 +149,18 @@ test "sidebar list height leaves room for the notice" {
     s.win_h = 100.0
     assert sidebar_list_height(s) == 200.0
 }
+
+test "sidebar falls back to All only when the agent has no sessions" {
+    let s = listed(0i64, [-1i64])
+    s.provider_filter = .Some(AgentProvider.Codex)
+    s.query = "missing"
+    recompute_visible(mut s)
+    assert s.visible.len() == 0u64
+    assert s.provider_filter == .Some(AgentProvider.Codex)
+
+    s.query = ""
+    s.provider_filter = .Some(AgentProvider.Claude)
+    recompute_visible(mut s)
+    assert s.provider_filter is .None
+    assert s.visible.len() == 1u64
+}
