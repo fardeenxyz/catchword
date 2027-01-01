@@ -1,0 +1,505 @@
+namespace catchword
+
+// Chats of Grok Build and the Cursor agent. They are one program now (`grok`, `agent` and
+// `cursor-agent` all start it), but where a chat is depends on what saved it:
+//
+//   ~/.grok/sessions/<folder>/<id>/      Grok, before the two were joined (providers.blood)
+//   ~/.grok/agent-host/sessions/<id>/    the joined program
+//   ~/.cursor/chats/<hash>/<id>/         the Cursor CLI, before that
+//   ~/.cursor/acp-sessions/<id>/         Cursor, run by another app
+//   ~/.cursor/projects/<folder>/agent-transcripts/<id>/<id>.jsonl
+//
+// The last is a plain log with every request and reply but no tool output. Cursor keeps one
+// for most chats. For those from its desktop app and its SDK, it is all we can read.
+
+// Pi can use Cursor as a model. Those runs start with this, and Pi lists the chat itself.
+priv const PI_RUN: str = "Cursor SDK tool boundary:"
+priv const TITLE_MESSAGES: u64 = 12u64
+
+@derive(Copy)
+priv enum ChatStore { Joined, Cli, OtherApp }
+
+// ---------------------------------------------------------------------------
+// Chat databases
+// ---------------------------------------------------------------------------
+
+struct StoredChat {
+    messages: Vec<std.json.Value>
+    // Older messages were left out.
+    cut: bool = false
+}
+
+@derive(Copy)
+enum ChatEnd { Start, Newest }
+
+fn chat_db_path(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for name in ["session.sqlite", "store.db"] {
+        let path = path_join(dir, name)
+        if scan_exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn cell_bytes(mut db: bsqlite.Database, sql: str, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rows = try { db.query_params(sql, params.view_of())? } catch { _ => return .None }
+    match rows.cell(0u64, 0u64) {
+        .Some(bsqlite.OwnedVal.Text(b)) => .Some(b.clone())
+        .Some(bsqlite.OwnedVal.Blob(b)) => .Some(b.clone())
+        _ => .None
+    }
+}
+
+priv fn from_hex(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len() / 2u64)
+    for i in 0u64..text.len() / 2u64 {
+        let high = hex_val(text[i * 2u64])
+        let low = hex_val(text[i * 2u64 + 1u64])
+        if high > 15u8 || low > 15u8 { break }
+        out.push(high * 16u8 + low)
+    }
+    out
+}
+
+priv fn varint(data: [u8], mut at: u64) -> Option<u64> {
+    let value: u64 = 0u64
+    for i in 0u64..9u64 {
+        if at >= data.len() { return .None }
+        let b = data[at]
+        at += 1u64
+        value |= (b & 127u8).to_u64() << (i * 7u64)
+        if b < 128u8 { return .Some(value) }
+    }
+    .None
+}
+
+// The ids of a chat's messages, oldest first. A chat is a tree of records named by their
+// SHA-256; its root is a protobuf message whose field 1 repeats the ids.
+priv fn message_ids(root: [u8]) -> Vec<str> {
+    let ids = Vec.new<str>()
+    let at: u64 = 0u64
+    while at < root.len() {
+        let .Some(tag) = varint(root, mut at) else { break }
+        let size: u64 = match tag & 7u64 {
+            0u64 => {
+                if varint(root, mut at) is .None { break }
+                0u64
+            }
+            1u64 => 8u64
+            2u64 => match varint(root, mut at) {
+                .Some(n) => n
+                .None => break
+            }
+            5u64 => 4u64
+            _ => break
+        }
+        if size > root.len() - at { break }
+        if tag == 10u64 && size == 32u64 { ids.push(std.enc.hex_str(root[at..at + size])) }
+        at += size
+    }
+    ids
+}
+
+// Messages from one end of a chat, oldest first. None when there is no chat to read.
+fn read_stored_chat(dir: str, end: ChatEnd, max_messages: u64, max_bytes: u64) -> Option<StoredChat> needs { std.sys.Fs } {
+    let .Some(path) = chat_db_path(dir) else { return .None }
+    let joined = path.ends_with("session.sqlite")
+    let db = try { bsqlite.Database.open(path)? } catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+
+    let about = if joined {
+        cell_bytes(mut db, "SELECT value FROM ItemTable WHERE key = ?1", "agentHost:sessionManifest") ?? Vec.new<u8>()
+    } else {
+        from_hex(cell_bytes(mut db, "SELECT value FROM meta WHERE key = ?1", "0") ?? Vec.new<u8>())
+    }
+    let .Some(info) = json_parse(about.view_of()) else { return .None }
+    let root_id = scan_first_str(info, ["latestRootBlobIdHex", "latestRootBlobId"]) ?? ""
+    if root_id.is_empty() { return .None }
+
+    let sql = if joined { "SELECT value FROM cursorDiskKV WHERE key = ?1" } else { "SELECT data FROM blobs WHERE id = ?1" }
+    let prefix = if joined { "agentKv:blob:" } else { "" }
+    let .Some(root) = cell_bytes(mut db, sql, "${prefix}${root_id}") else { return .None }
+    let ids = message_ids(root.view_of())
+
+    let found = Vec.new<std.json.Value>()
+    let bytes: u64 = 0u64
+    let cut = false
+    for n in 0u64..ids.len() {
+        if n >= max_messages || bytes >= max_bytes {
+            cut = true
+            break
+        }
+        let i = if end is .Newest { ids.len() - 1u64 - n } else { n }
+        let .Some(data) = cell_bytes(mut db, sql, "${prefix}${ids[i]}") else { continue }
+        bytes += data.len()
+        if json_parse(data.view_of()) is .Some(message) { found.push(move message) }
+    }
+    if end is .Newest { found.reverse() }
+    .Some(StoredChat { messages: found, cut })
+}
+
+// ---------------------------------------------------------------------------
+// Logs
+// ---------------------------------------------------------------------------
+
+priv fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let entries = try { std.sys.Fs.list(path)? } catch { _ => return out }
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir && !e.name.starts_with(".") { out.push(path_join(path, e.name)) }
+    }
+    out
+}
+
+// Adds each chat's log under `projects` to `logs`, by chat id. Subagents have theirs a
+// level down, in the chat that started them, and are not listed. A chat can have two logs
+// when Cursor moved it; the one it went on writing is longer.
+priv fn find_logs(projects: str, mut logs: Map<str, str>) needs { std.sys.Fs } {
+    for project in folders_in(projects) {
+        for dir in folders_in(path_join(project, "agent-transcripts")) {
+            let id = file_name(dir)
+            let path = path_join(dir, "${id}.jsonl")
+            let .Some(stamp) = scan_stat(path) else { continue }
+            if logs.lookup(id) is .Some(other) && scan_stat(other) is .Some(o) && o.size >= stamp.size { continue }
+            logs.insert(id, path)
+        }
+    }
+}
+
+// The log of one chat.
+fn chat_log(home: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    for projects in [".grok/agent-host/projects", ".cursor/projects"] {
+        for project in folders_in(path_join(home, projects)) {
+            let path = path_join(project, "agent-transcripts/${id}/${id}.jsonl")
+            if scan_exists(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+// What the person typed in a message of theirs. Cursor sends its own context and
+// summaries as if the person had; what was typed is inside <user_query>.
+fn typed_request(content: std.json.Value) -> Option<str> {
+    let text = ""
+    if content.is_str() {
+        text = value_as_str(content) ?? ""
+    } else if content.is_array() {
+        for i in 0u64..content.len() {
+            let .Some(item) = json_array_at(content, i) else { continue }
+            if json_str(item, "text") is .Some(part) { text.push("${part}\n") }
+        }
+    }
+    let asked = std.text.trim(unwrap_xml_tag(text, "<user_query>", "</user_query>"))
+    if asked.is_empty() { return .None }
+    let is_context = find_tag(text, "<user_query>", 0u64) is .None
+        && (asked.starts_with("<") || asked.starts_with("Your conversation was summarized"))
+    if is_context { .None } else { .Some(asked) }
+}
+
+priv fn first_request(messages: [std.json.Value]) -> Option<str> {
+    for m in messages {
+        if (json_str(m, "role") ?? "") != "user" { continue }
+        // Logs keep the content one level further down.
+        let content = match m.get_view("message") {
+            .Some(inner) => inner.get_view("content")
+            .None => m.get_view("content")
+        }
+        if content is .Some(c) && typed_request(c.to_owned()) is .Some(asked) { return .Some(asked) }
+    }
+    .None
+}
+
+priv fn first_request_in_log(path: str) -> Option<str> needs { std.sys.Fs } {
+    for size in [scan_head_initial_bytes, scan_head_fallback_bytes] {
+        let head = scan_json_lines_head(path, 40u64, size)
+        if first_request(head.objects.view_of()) is .Some(asked) { return .Some(asked) }
+        if head.file_size <= size { break }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Listing
+// ---------------------------------------------------------------------------
+
+priv fn first_workspace(info: std.json.Value) -> Option<str> {
+    let .Some(paths) = info.get_view("workspacePaths") else { return .None }
+    let .Some(first) = json_array_at(paths.to_owned(), 0u64) else { return .None }
+    value_as_str(first)
+}
+
+// Cursor names a project folder after its path, with every "/", "." and space as "-".
+// This finds the real path, or None when it is gone. `parts` are what is left of the name.
+priv fn folder_named(base: str, parts: [str]) -> Option<str> needs { std.sys.Fs } {
+    if parts.is_empty() { return .Some(base.clone()) }
+    for entry in folders_or_hidden(base) {
+        let words = name_parts(entry)
+        if words.is_empty() || words.len() > parts.len() { continue }
+        let same = true
+        for i in 0u64..words.len() {
+            if words[i] != parts[i] { same = false }
+        }
+        if same && folder_named(path_join(base, entry), parts[words.len()..]) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn folders_or_hidden(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let entries = try { std.sys.Fs.list(path)? } catch { _ => return out }
+    for e in entries {
+        // "/var" and "/tmp" are links.
+        if e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink { out.push(e.name.clone()) }
+    }
+    out
+}
+
+priv fn name_parts(name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = name
+    let start: u64 = 0u64
+    for i in 0u64..=b.len() {
+        if i < b.len() && std.text.is_ascii_alnum(b[i]) { continue }
+        if i > start { out.push(name[start..i].clone()) }
+        start = i + 1u64
+    }
+    out
+}
+
+// A chat kept in a folder of its own. None when nothing was ever said in it.
+priv fn stored_session(home: str, dir: str, store: ChatStore, stamp: FileStamp, executable: str, logs: Map<str, str>) -> Option<AgentSession> needs { std.sys.Fs } {
+    let info = scan_json_dictionary(path_join(dir, "meta.json")) ?? .Null
+    let id = file_name(dir)
+    let model: Option<str> = .None
+    if store is .Joined {
+        // No time of change: opened, never used. No model file: a subagent.
+        if info.get_view("updatedAtMs") is .None { return .None }
+        let .Some(head) = read_file_head(path_join(dir, "grok-session-model"), 200u64) else { return .None }
+        model = scan_clean_string(.Some(std.text.from_utf8_lossy(head.bytes.view_of())))
+    }
+
+    let asked: Option<str> = match read_stored_chat(dir, .Start, TITLE_MESSAGES, scan_dict_max_bytes) {
+        .Some(chat) => first_request(chat.messages.view_of())
+        .None => .None
+    }
+    if asked.is_none() && logs.lookup(id) is .Some(log) { asked = first_request_in_log(log) }
+    let .Some(request) = asked else { return .None }
+
+    let title = json_str(info, "title") ?? ""
+    let named: Option<str> = if is_placeholder_title(title) { .None } else { clean_title(title) }
+    if named.is_none() { named = message_title(request) }
+
+    let folder = json_str(info, "cwd")
+    if folder.is_none() { folder = first_workspace(info) }
+    if folder.is_none() && logs.lookup(id) is .Some(log) { folder = log_folder(log) }
+
+    let updated = json_date(info, "updatedAtMs")
+    if updated.is_none() { updated = scan_timestamp_or_none(stamp.mtime_ns) }
+
+    // The program has no way to open a chat that another app keeps.
+    let command: Option<str> = if store is .OtherApp { .None } else { .Some(make_command(executable, ["--resume", id.clone()], folder)) }
+    .Some(AgentSession {
+        id: make_session_id(AgentProvider.Grok, id, dir)
+        provider: AgentProvider.Grok
+        session_id: id
+        title: named ?? "Grok session ${value_prefix8(id)}"
+        working_directory: folder
+        source_path: dir.clone()
+        last_updated: updated
+        model
+        detail: .Some(match store {
+            .Joined => "Grok Build"
+            .Cli => "Cursor CLI"
+            .OtherApp => "Cursor, used by another app"
+        })
+        resume_command: command
+        source_mtime_ns: stamp.mtime_ns
+        source_size: stamp.size
+    })
+}
+
+priv fn log_folder(log: str) -> Option<str> needs { std.sys.Fs } {
+    let project = file_name(parent_dir(parent_dir(parent_dir(log))))
+    folder_named("/", name_parts(project).view_of())
+}
+
+// A chat from the Cursor desktop app or its SDK, which only has a log here.
+priv fn logged_session(home: str, id: str, log: str, stamp: FileStamp) -> Option<AgentSession> needs { std.sys.Fs } {
+    let .Some(request) = first_request_in_log(log) else { return .None }
+    if request.starts_with(PI_RUN) { return .None }
+    let desktop = scan_json_dictionary(path_join(home, ".grok/agent-host-daemon/sessions/${id}/meta.json"))
+    let info = desktop ?? .Null
+    if json_bool(info, "isArchived") ?? false { return .None }
+
+    let title = json_str(info, "title") ?? ""
+    let named: Option<str> = if is_placeholder_title(title) { .None } else { clean_title(title) }
+    if named.is_none() { named = message_title(request) }
+    let folder = first_workspace(info)
+    if folder.is_none() { folder = log_folder(log) }
+    let updated = json_date(info, "updatedAtMs")
+    if updated.is_none() { updated = scan_timestamp_or_none(stamp.mtime_ns) }
+    .Some(AgentSession {
+        id: make_session_id(AgentProvider.Grok, id, log)
+        provider: AgentProvider.Grok
+        session_id: id.clone()
+        title: named ?? "Grok session ${value_prefix8(id)}"
+        working_directory: folder
+        source_path: log.clone()
+        last_updated: updated
+        detail: .Some(if desktop is .Some(_) { "Cursor desktop app" } else { "Cursor, used by another app" })
+        source_mtime_ns: stamp.mtime_ns
+        source_size: stamp.size
+    })
+}
+
+priv fn unchanged(cached: [AgentSession], by_path: Map<str, u64>, path: str, stamp: FileStamp) -> Option<AgentSession> {
+    let .Some(i) = by_path.lookup(path) else { return .None }
+    let s = cached[i]
+    if s.source_mtime_ns == stamp.mtime_ns && s.source_size == stamp.size { .Some(s.clone()) } else { .None }
+}
+
+// Every chat outside ~/.grok/sessions. Returns how many were taken from `cached` as they were.
+fn scan_cursor_chats(
+    home: str,
+    executable: str,
+    cached: [AgentSession],
+    by_path: Map<str, u64>,
+    mut out: Vec<AgentSession>,
+) -> u64 needs { std.sys.Fs } {
+    let reused: u64 = 0u64
+    let logs = Map.new<str, str>()
+    find_logs(path_join(home, ".cursor/projects"), mut logs)
+    find_logs(path_join(home, ".grok/agent-host-daemon/projects"), mut logs)
+
+    let found = Vec.new<(str, ChatStore)>()
+    for dir in folders_in(path_join(home, ".grok/agent-host/sessions")) { found.push((dir.clone(), .Joined)) }
+    for group in folders_in(path_join(home, ".cursor/chats")) {
+        for dir in folders_in(group) { found.push((dir.clone(), .Cli)) }
+    }
+    for dir in folders_in(path_join(home, ".cursor/acp-sessions")) { found.push((dir.clone(), .OtherApp)) }
+
+    let stored = Set.new<str>()
+    for (dir, store) in found {
+        let .Some(db) = chat_db_path(dir) else { continue }
+        let .Some(stamp) = scan_sqlite_stamp(db) else { continue }
+        if scan_stat(path_join(dir, "meta.json")) is .Some(meta) {
+            // A chat can be renamed without a new message.
+            stamp.mtime_ns = std.num.max<i64>(stamp.mtime_ns, meta.mtime_ns)
+        }
+        stored.insert(file_name(dir))
+        if unchanged(cached, by_path, dir, stamp) is .Some(s) {
+            out.push(move s)
+            reused += 1u64
+        } else if stored_session(home, dir, store, stamp, executable, logs) is .Some(s) {
+            out.push(move s)
+        }
+    }
+
+    for (id, log) in logs.entries() {
+        if stored.contains(id) { continue }
+        let .Some(stamp) = scan_stat(log) else { continue }
+        if unchanged(cached, by_path, log, stamp) is .Some(s) {
+            out.push(move s)
+            reused += 1u64
+        } else if logged_session(home, id, log, stamp) is .Some(s) {
+            out.push(move s)
+        }
+    }
+    reused
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "message ids are read from a chat's root" {
+    let one = std.text.repeat("11", 32u64)
+    let two = std.text.repeat("22", 32u64)
+    // Field 1 twice, with a number, a short text and a later field 8 that are not ids.
+    let root = from_hex("0a20${one}5001120261620a20${two}4220${one}")
+    assert message_ids(root.view_of()) == [one.clone(), two]
+    // Cut short: what came before is kept.
+    assert message_ids(root.view_of()[..40u64]) == [one]
+    assert message_ids(from_hex("ffffffffffffffffffffff").view_of()).is_empty()
+}
+
+priv fn request_in(json: str) -> str { typed_request(json_parse_text(json) ?? .Null) ?? "none" }
+
+test "only what the person typed counts as a request" {
+    assert request_in("[{\"type\":\"text\",\"text\":\"<timestamp>Friday</timestamp>\\n<user_query>\\nFix it\\n</user_query>\"}]") == "Fix it"
+    assert request_in("\"<user_info>\\nOS Version: darwin</user_info>\"") == "none"
+    assert request_in("\"\\n\\nYour conversation was summarized due to context constraints.\"") == "none"
+    assert request_in("\"Plain words\"") == "Plain words"
+}
+
+test "a project folder is found from Cursor's name for it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/me/.pencil/my docs/1a-2b")?
+        std.sys.Fs.make_dir_all("/Users/me/my")?
+        assert folder_named("/", name_parts("Users-me-pencil-my-docs-1a-2b").view_of()) == .Some("/Users/me/.pencil/my docs/1a-2b")
+        assert folder_named("/", name_parts("Users-me-gone").view_of()) == .None
+    }
+}
+
+// A chat as the joined program saves it: one request, a tool call, a reply.
+fn save_test_chat(dir: str, meta: str) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(path_join(dir, "meta.json"), std.bytes.of_str(meta))?
+    let db = bsqlite.Database.open_rw(path_join(dir, "session.sqlite"))?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB)")?
+    let _ = db.exec("CREATE TABLE cursorDiskKV (key TEXT UNIQUE, value BLOB)")?
+    let root = ""
+    for (n, message) in [
+        ("11", "{\"role\":\"system\",\"content\":\"You are an agent.\"}"),
+        ("22", "{\"role\":\"user\",\"content\":\"<user_info>macOS</user_info>\"}"),
+        ("33", "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<user_query>List the files</user_query>\"}]}"),
+        ("44", "{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"hm\"},{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"Glob\",\"args\":{\"glob\":\"*.md\"}}]}"),
+        ("55", "{\"role\":\"tool\",\"content\":[{\"type\":\"tool-result\",\"toolCallId\":\"c1\",\"toolName\":\"Glob\",\"result\":\"a.md\"}]}"),
+        ("66", "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"One file.\"}]}"),
+    ] {
+        let id = std.text.repeat(n, 32u64)
+        root.push("0a20${id}")
+        let _ = db.exec("INSERT INTO cursorDiskKV VALUES ('agentKv:blob:${id}', '${message}')")?
+    }
+    let _ = db.exec("INSERT INTO cursorDiskKV VALUES ('agentKv:blob:aa', x'${root}')")?
+    let _ = db.exec("INSERT INTO ItemTable VALUES ('agentHost:sessionManifest', '{\"latestRootBlobIdHex\":\"aa\"}')")?
+}
+
+test "chats of the joined program and the Cursor CLI are listed once, and only if used" {
+    provide { std.sys.MemFs } {
+        let host = "/h/.grok/agent-host/sessions"
+        let started = "{\"updatedAtMs\":1797231601108,\"title\":\"List files\",\"workspacePaths\":[\"/h/app\"]}"
+        save_test_chat("${host}/used", started)?
+        std.sys.Fs.write("${host}/used/grok-session-model", b"gpt-6.3-astra")?
+        // Opened and closed again.
+        save_test_chat("${host}/unused", "{\"workspacePaths\":[\"/h/app\"]}")?
+        std.sys.Fs.write("${host}/unused/grok-session-model", b"gpt-6.3-astra")?
+        // A subagent has no model file.
+        save_test_chat("${host}/helper", started)?
+        save_test_chat("/h/.cursor/acp-sessions/other-app", "{\"cwd\":\"/h/app\"}")?
+
+        let projects = "/h/.cursor/projects/h-app/agent-transcripts"
+        let request = "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<user_query>"
+        let reply = "{\"role\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Done.\\n\\n[REDACTED]\"}]}}\n"
+        for (id, text) in [("desktop", "Tidy the docs"), ("pi-run", PI_RUN), ("other-app", "Same chat as in the store")] {
+            std.sys.Fs.make_dir_all("${projects}/${id}")?
+            std.sys.Fs.write("${projects}/${id}/${id}.jsonl", std.bytes.of_str("${request}${text}</user_query>\"}]}}\n${reply}"))?
+        }
+
+        let listed = Vec.new<AgentSession>()
+        assert scan_cursor_chats("/h", "grok", [], Map.new<str, u64>(), mut listed) == 0u64
+        let seen = ""
+        for s in listed { seen.push("${s.session_id}: ${s.title}, ${s.model ?? "-"}, ${s.resume_command is .Some(_)}\n") }
+        assert seen == "used: List files, gpt-6.3-astra, true\nother-app: List the files, -, false\ndesktop: Tidy the docs, -, false\n"
+        assert listed[0u64].working_directory == .Some("/h/app")
+
+        // Nothing changed, so nothing is read again.
+        let again = Vec.new<AgentSession>()
+        assert scan_cursor_chats("/h", "grok", listed.view_of(), build_cache_index(listed.view_of()), mut again) == 3u64
+    }
+}

@@ -785,7 +785,9 @@ fn draw_chat_pane(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
                     pad: ui.Insets { left: 0.0, top, right: 0.0, bottom }
                 }, { mut v =>
                     if item_i == 0u64 && state.transcript.truncated_large_file {
-                        v.text_box("large", "Showing the end of this ${format_bytes_short(state.transcript.source_bytes)} session.",
+                        let size = state.transcript.source_bytes
+                        let whole = if size > 0u64 { "${format_bytes_short(size)} session" } else { "session" }
+                        v.text_box("large", "Showing the end of this ${whole}.",
                             .Fixed { pt: col_w }, .Hug, cs.note)
                         v.spacer("large-gap", .Fill, .Fixed { pt: CHAT_TOP_PT })
                     }

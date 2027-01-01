@@ -82,7 +82,7 @@ pub fn AgentProvider.storage_hint(p: AgentProvider) -> str {
         AgentProvider.Factory => "~/.factory/sessions"
         AgentProvider.Pi => "~/.pi/agent/sessions"
         AgentProvider.CommandCode => "~/.commandcode/projects"
-        AgentProvider.Grok => "~/.grok/sessions"
+        AgentProvider.Grok => "~/.grok and ~/.cursor"
     }
 }
 
@@ -258,6 +258,8 @@ pub struct TranscriptResult {
     pub items: Vec<ChatItem> = Vec.new<ChatItem>()
     pub truncated_large_file: bool = false
     pub source_bytes: u64 = 0u64
+    // All of the session was read, and nobody has said anything in it.
+    pub nothing_said: bool = false
 }
 
 pub fn TranscriptResult.empty(move note: Option<str>) -> TranscriptResult {

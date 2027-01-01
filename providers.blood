@@ -1075,7 +1075,7 @@ fn scan_pi_incremental(
         [".jsonl"],
         scan_maximum_sessions_per_provider,
         2u64,
-        [".pi-agent-browser-artifacts"],
+        [".pi-agent-browser-artifacts", "subagent-artifacts"],
         [],
         [],
     )
@@ -1151,6 +1151,53 @@ fn scan_pi_incremental(
 // OpenCode
 // ---------------------------------------------------------------------------
 
+// The name OpenCode gives a session until it has one: "New session - 2026-08-30T12:21:18.260Z".
+fn scan_is_unnamed_opencode(title: str) -> bool {
+    std.text.trim(title).is_empty() || title.starts_with("New session - ")
+}
+
+// `{"id":"glm-5.2","providerID":"zai-coding-plan"}` is shown as "glm-5.2".
+priv fn scan_opencode_model(stored: str) -> str {
+    if json_parse_text(stored) is .Some(v) && json_str(v, "id") is .Some(id) { return id }
+    stored.clone()
+}
+
+test "an OpenCode model is shown by its name" {
+    assert scan_opencode_model("{\"id\":\"glm-5.2\",\"providerID\":\"zai\"}") == "glm-5.2"
+    assert scan_opencode_model("gpt-5") == "gpt-5"
+}
+
+priv fn scan_one_line_sql(column: str) -> str {
+    "replace(replace(replace(coalesce(${column}, ''), char(9), ' '), char(10), ' '), char(13), ' ')"
+}
+
+// Columns: id, title, folder, updated, model, agent, last change, first message of an unnamed
+// session. Current versions keep sessions in `session_v2`; `session` still has a few that
+// were never copied over, and is all there is in older versions.
+fn scan_opencode_rows(database: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let title = scan_one_line_sql("s.title")
+    let folder = scan_one_line_sql("coalesce(nullif(s.directory, ''), project.worktree)")
+    let shared = "${title}, ${folder}, s.time_updated, coalesce(s.model, ''), coalesce(s.agent, '')"
+    let listed = "left join project on s.project_id = project.id where s.time_archived is null and (s.parent_id is null or s.parent_id = '')"
+    let rows = scan_query_sqlite(database, """
+select s.id, ${shared},
+       coalesce((select m.time_updated from session_message m where m.session_id = s.id order by m.seq desc limit 1), s.time_updated),
+       case when coalesce(s.title, '') = '' or s.title like 'New session - %'
+            then coalesce((select m.data from session_message m where m.session_id = s.id and m.type = 'user' order by m.seq limit 1), '')
+            else '' end
+from session_v2 s ${listed}
+order by s.time_updated desc limit 10000
+""", 8u64)
+    let not_copied = if rows.is_empty() { "" } else { "and s.id not in (select id from session_v2)" }
+    let older = scan_query_sqlite(database, """
+select s.id, ${shared}, s.time_updated, ''
+from session s ${listed} ${not_copied}
+order by s.time_updated desc limit 10000
+""", 8u64)
+    rows.append_move(move older)
+    rows
+}
+
 fn scan_opencode_incremental(
     home: str,
     executable: str,
@@ -1183,30 +1230,20 @@ fn scan_opencode_incremental(
             if db_unchanged {
                 drain_into_vec(mut sessions, move cached_db)
             } else {
-                let query = """
-select session.id,
-       replace(replace(replace(coalesce(nullif(session.title, ''), session.slug, session.id), char(9), ' '), char(10), ' '), char(13), ' '),
-       replace(replace(replace(coalesce(nullif(session.directory, ''), project.worktree, ''), char(9), ' '), char(10), ' '), char(13), ' '),
-       session.time_updated,
-       coalesce(session.model, ''),
-       coalesce(session.agent, '')
-from session left join project on session.project_id = project.id
-where session.time_archived is null
-  and (session.parent_id is null or session.parent_id = '')
-order by session.time_updated desc
-limit 10000
-"""
-                let rows = scan_query_sqlite(database, query, 6u64)
+                let rows = scan_opencode_rows(database)
                 for ri in 0..rows.len() {
                     if rows[ri].len() < 4u64 { continue }
                     let session_id = rows[ri][0].clone()
-                    let title_opt = clean_title(rows[ri][1])
+                    let title_opt: Option<str> = if scan_is_unnamed_opencode(rows[ri][1]) { .None } else { clean_title(rows[ri][1]) }
+                    if title_opt.is_none() && json_parse_text(rows[ri][7]) is .Some(first) {
+                        title_opt = message_title(json_str(first, "text") ?? "")
+                    }
                     let title = title_opt ?? "OpenCode session ${value_prefix8(session_id)}"
                     let cwd: Option<str> = .None
                     if !rows[ri][2].is_empty() { cwd = .Some(rows[ri][2].clone()) }
                     let updated = parse_timestamp(rows[ri][3])
                     let model: Option<str> = .None
-                    if rows[ri].len() > 4u64 && !rows[ri][4].is_empty() { model = .Some(rows[ri][4].clone()) }
+                    if !rows[ri][4].is_empty() { model = .Some(scan_opencode_model(rows[ri][4])) }
                     let agent: Option<str> = .None
                     if rows[ri].len() > 5u64 && !rows[ri][5].is_empty() { agent = .Some(rows[ri][5].clone()) }
                     let detail_text = "OpenCode SQLite session"
@@ -1224,8 +1261,10 @@ limit 10000
                         model,
                         detail: .Some(detail_text),
                         resume_command: .Some(command),
-                        source_mtime_ns: stamp.mtime_ns,
-                        source_size: stamp.size,
+                        source_mtime_ns: match parse_timestamp(rows[ri][6]) {
+                            .Some(changed) => changed.ns
+                            .None => stamp.mtime_ns
+                        },
                     })
                 }
                 any_changed = true
@@ -1395,9 +1434,11 @@ limit 10000
     for ri in 0..rows.len() {
         if rows[ri].len() < 4u64 { continue }
         let session_id = rows[ri][0].clone()
+        let log: str = if rows[ri].len() > 5u64 { rows[ri][5].clone() } else { "" }
+        let on_disk: Option<str> = if log.is_empty() { .None } else { log_on_disk(log) }
         let title_opt: Option<str> = if rows[ri][1] == session_id { .None } else { message_title(rows[ri][1]) }
-        if title_opt.is_none() && rows[ri].len() > 5u64 && !rows[ri][5].is_empty() {
-            title_opt = scan_codex_rollout_title(rows[ri][5], cached.view_of(), cached_by_path)
+        if title_opt.is_none() && on_disk is .Some(path) {
+            title_opt = scan_codex_rollout_title(path, cached.view_of(), cached_by_path)
         }
         let title = title_opt ?? "Codex session ${value_prefix8(session_id)}"
         let cwd: Option<str> = .None
@@ -1405,13 +1446,12 @@ limit 10000
         let updated = parse_timestamp(rows[ri][3])
         let model: Option<str> = .None
         if rows[ri].len() > 4u64 && !rows[ri][4].is_empty() { model = .Some(rows[ri][4].clone()) }
-        let source_path = if rows[ri].len() > 5u64 && !rows[ri][5].is_empty() {
-            rows[ri][5].clone()
-        } else {
-            database.clone()
-        }
+        let listed_path = if log.is_empty() { database.clone() } else { log.clone() }
+        let source_path = on_disk ?? listed_path.clone()
+        let log_stamp = scan_stat(source_path) ?? FileStamp {}
         let command = make_command(executable, ["resume", session_id.clone()], cwd)
-        let id = make_session_id(AgentProvider.Codex, session_id, source_path)
+        // Named after the listed path, which stays the same when the log is compressed.
+        let id = make_session_id(AgentProvider.Codex, session_id, listed_path)
         sessions.push(AgentSession {
             id,
             provider: AgentProvider.Codex,
@@ -1423,8 +1463,8 @@ limit 10000
             model,
             detail: .Some("Codex SQLite thread"),
             resume_command: .Some(command),
-            source_mtime_ns: stamp.mtime_ns,
-            source_size: stamp.size,
+            source_mtime_ns: log_stamp.mtime_ns,
+            source_size: log_stamp.size,
         })
     }
 
@@ -1473,7 +1513,8 @@ fn extract_command_code_fields(
         if cwd.is_none() {
             if json_str(object, "cwd") is .Some(value) { cwd = .Some(value) }
         }
-        if scan_str_equals(object, "role", "user") || scan_str_equals(object, "role", "assistant") {
+        if scan_message_role_is(object, "user") || scan_message_role_is(object, "assistant")
+            || scan_str_equals(object, "role", "user") || scan_str_equals(object, "role", "assistant") {
             message_count += 1i64
         }
     }
@@ -1598,12 +1639,7 @@ fn scan_grok_incremental(
     let root = path_join(home, ".grok/sessions")
     let root_entries = match try { std.sys.Fs.list(root)? } {
         .Ok(v) => v,
-        .Err(_) => {
-            return ProviderScanOutcome {
-                sessions,
-                changed: cached.len() > 0u64,
-            }
-        }
+        .Err(_) => Vec.new<std.sys.DirEntry>(),
     }
 
     for pi in 0..root_entries.len() {
@@ -1704,6 +1740,8 @@ fn scan_grok_incremental(
             }
         }
     }
+
+    reused_count += scan_cursor_chats(home, executable, cached.view_of(), cached_by_path, mut sessions)
 
     if reused_count != cached.len() || sessions.len() != cached.len() {
         any_changed = true

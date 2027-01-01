@@ -9,6 +9,13 @@ const TR_CODEX_TAIL_BYTES: u64 = 4_194_304u64
 const TR_PRETTY_MAX_BYTES: u64 = 6144u64
 const TR_RAW_FIELD_MAX_BYTES: u64 = 32_768u64
 const TR_MAX_MESSAGES: u64 = 500u64
+// The end of a log can be a few lines of pasted images. Then more of it is read, up to
+// the widest tail, until there is a conversation to show.
+const TR_ENOUGH_MESSAGES: u64 = 60u64
+const TR_WIDEST_TAIL_BYTES: u64 = 67_108_864u64
+const TR_OPENCODE_PAGE: u64 = 40u64
+const TR_OPENCODE_MAX_BYTES: u64 = 4_194_304u64
+const TR_STORED_MAX_BYTES: u64 = 4_194_304u64
 const TR_TOOL_SUMMARY_MAX_CHARS: u64 = 90u64
 const TR_TOOL_DETAIL_MAX_CHARS: u64 = 4000u64
 const TR_CODE_MAX_LINES: u64 = 60u64
@@ -18,14 +25,14 @@ priv struct LoadedTranscript {
     messages: Vec<TranscriptMessage>
     truncated_large_file: bool = false
     source_bytes: u64 = 0u64
+    // There was nothing to read: the session is listed, but its log is gone.
+    missing: bool = false
+    // No messages came out of it, but it could not be opened or seems to have a reply.
+    unread: bool = false
 }
 
-priv fn loaded_empty() -> LoadedTranscript {
-    LoadedTranscript {
-        messages: Vec.new<TranscriptMessage>(),
-        truncated_large_file: false,
-        source_bytes: 0u64,
-    }
+priv fn loaded_missing() -> LoadedTranscript {
+    LoadedTranscript { messages: Vec.new<TranscriptMessage>(), missing: true }
 }
 
 // ---------------------------------------------------------------------------
@@ -45,8 +52,12 @@ pub fn load_transcript(session: AgentSession) -> TranscriptResult needs { std.sy
     if loaded.messages.len() == 0u64 {
         let note = if loaded.truncated_large_file {
             "No readable transcript messages were found in the latest tail of this ${format_bytes_short(loaded.source_bytes)} session file."
+        } else if loaded.missing {
+            "The file for this session is not there any more, so its chat can't be shown."
+        } else if loaded.unread {
+            "This session has a chat, but it couldn't be read."
         } else {
-            tr_empty_note(session.provider)
+            "There are no messages in this session."
         }
         return TranscriptResult {
             messages: Vec.new<TranscriptMessage>(),
@@ -54,6 +65,7 @@ pub fn load_transcript(session: AgentSession) -> TranscriptResult needs { std.sy
             items: Vec.new<ChatItem>(),
             truncated_large_file: loaded.truncated_large_file,
             source_bytes: loaded.source_bytes,
+            nothing_said: !loaded.truncated_large_file && !loaded.missing && !loaded.unread,
         }
     }
     TranscriptResult {
@@ -90,13 +102,6 @@ pub fn transcript_plain_text(result: TranscriptResult) -> str {
         out.push_str(msg.text)
     }
     std.bytes.Bytes.into_str_lossy(move out)
-}
-
-priv fn tr_empty_note(provider: AgentProvider) -> str {
-    match provider {
-        AgentProvider.Codex => "No local Codex transcript messages were found for this saved thread.",
-        _ => "No readable transcript messages were found in the local session source.",
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -681,7 +686,7 @@ priv fn tr_normalized_type(v: std.json.Value) -> str {
 
 priv fn tr_should_skip_content_block(v: std.json.Value) -> bool {
     let t = tr_normalized_type(v)
-    t == "thinking" || t == "step-start" || t == "step-finish"
+    t == "thinking" || t == "reasoning" || t == "redacted-reasoning" || t == "step-start" || t == "step-finish"
 }
 
 priv fn tr_is_tool_object(v: std.json.Value) -> bool {
@@ -1212,11 +1217,19 @@ priv fn tr_tool_activity_message(v: std.json.Value, id: str, timestamp: Option<s
     tr_append_line(mut lines, "Status", status)
     tr_append_line(mut lines, "ID", tr_clone_opt_str(tool_id))
 
-    tr_append_json_line(mut lines, "Input", v, ["input", "arguments", "rawInput"])
+    tr_append_json_line(mut lines, "Input", v, ["input", "arguments", "args", "rawInput"])
     tr_append_json_line(mut lines, "Output", v, ["output", "rawOutput"])
     match v.get_view("content") {
         .Some(content) => tr_append_formatted_line(mut lines, "Content", content),
         .None => {}
+    }
+    if v.get_view("state") is .Some(state) && state.is_object() {
+        tr_append_json_line(mut lines, "Input", state, ["input"])
+        match state.get_view("content") {
+            .Some(content) => tr_append_line(mut lines, "Output", tr_text_content(content)),
+            .None => tr_append_json_line(mut lines, "Output", state, ["output"]),
+        }
+        tr_append_json_line(mut lines, "Error", state, ["error"])
     }
     tr_append_nested_or_direct(mut lines, "Result", v, "run", "result")
     tr_append_nested_or_direct(mut lines, "Error", v, "run", "error")
@@ -1436,14 +1449,81 @@ priv fn tr_oldest_order(mtimes: [i64], limit: u64) -> Vec<u64> {
 // JSONL transcripts (Claude, Factory, Pi, CommandCode, Grok)
 // ---------------------------------------------------------------------------
 
-priv fn tr_load_grok(s: AgentSession) -> LoadedTranscript needs { std.sys.Fs } {
+priv fn tr_load_grok(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
+    if s.source_path.ends_with(".jsonl") { return tr_load_jsonl(s.source_path, AgentProvider.Grok) }
+    if chat_db_path(s.source_path) is .Some(_) { return tr_load_stored_chat(home_directory(), s.source_path) }
     let first_path = path_join(s.source_path, "chat_history.jsonl")
     let first = tr_load_jsonl(first_path, AgentProvider.Grok)
     if first.messages.len() > 0u64 { return first }
     let second_path = path_join(s.source_path, "events.jsonl")
     let second = tr_load_jsonl(second_path, AgentProvider.Grok)
+    second.unread = second.unread || first.unread
     if second.messages.len() > 0u64 || second.source_bytes > 0u64 { return second }
     first
+}
+
+// A chat's database has the tool output but drops what was summarised away; its log keeps
+// every message. The one in which more was said is shown.
+priv fn tr_load_stored_chat(home: str, dir: str) -> LoadedTranscript needs { std.sys.Fs } {
+    let out = LoadedTranscript { messages: Vec.new<TranscriptMessage>() }
+    if read_stored_chat(dir, .Newest, TR_MAX_MESSAGES, TR_STORED_MAX_BYTES) is .Some(chat) {
+        out.truncated_large_file = chat.cut
+        for i in 0u64..chat.messages.len() {
+            let m = chat.messages[i]
+            if m.get_view("content") is .Some(content) {
+                tr_cursor_message(mut out.messages, tr_role(json_str(m, "role")), content, "message-${i}")
+            }
+        }
+    }
+    if out.messages.len() > TR_MAX_MESSAGES {
+        out.truncated_large_file = true
+        out.messages = tr_tail_messages(move out.messages, TR_MAX_MESSAGES)
+    }
+    if chat_log(home, file_name(dir)) is .Some(log) {
+        let logged = tr_load_jsonl(log, AgentProvider.Grok)
+        if tr_said_count(logged) > tr_said_count(out) { return logged }
+    }
+    // Only chats with a request in them are listed.
+    out.unread = out.messages.is_empty()
+    out
+}
+
+// Whether a log mentions a reply. Every tool's log does once it has one, so a log without
+// messages that does is in a format we can't read, not empty.
+priv fn tr_has_reply(log: str) -> bool { log.contains("\"assistant\"") }
+
+priv fn tr_said_count(loaded: LoadedTranscript) -> u64 {
+    let n: u64 = 0u64
+    for m in loaded.messages {
+        if m.role is .User || m.role is .Assistant { n += 1u64 }
+    }
+    n
+}
+
+priv fn tr_cursor_message(mut out: Vec<TranscriptMessage>, role: TranscriptRole, content: std.json.Value, id_base: str) {
+    if role is .User {
+        if typed_request(content) is .Some(asked) && clean_text(asked) is .Some(text) {
+            out.push(tr_plain_message(id_base, .User, text, .None, .None))
+        }
+        return
+    }
+    let start = out.len()
+    tr_transcript_messages(mut out, content, role, id_base, .None, .None)
+    // Logs have this where the model's reasoning was.
+    if role is .Assistant {
+        let hidden = "[REDACTED]"
+        let kept = Vec.new<TranscriptMessage>()
+        while out.len() > start {
+            let m = out.pop() catch { _ => break }
+            if m.role is .Assistant {
+                if m.text.ends_with(hidden) { m.text = std.text.trim(m.text[..m.text.len() - hidden.len()]) }
+                if m.text.is_empty() { continue }
+            }
+            kept.push(move m)
+        }
+        kept.reverse()
+        out.append_move(move kept)
+    }
 }
 
 priv fn tr_jsonl_line_may_match(line: str, provider: AgentProvider) -> bool {
@@ -1457,9 +1537,22 @@ priv fn tr_jsonl_line_may_match(line: str, provider: AgentProvider) -> bool {
 }
 
 priv fn tr_load_jsonl(path: str, provider: AgentProvider) -> LoadedTranscript needs { std.sys.Fs } {
-    let tail = match read_file_tail_lines(path, TR_JSONL_TAIL_BYTES) {
+    let window = TR_JSONL_TAIL_BYTES
+    loop {
+        let loaded = tr_read_jsonl(path, provider, window)
+        if tr_is_enough(loaded, window) { return loaded }
+        window = std.num.min<u64>(window * 4u64, TR_WIDEST_TAIL_BYTES)
+    }
+}
+
+priv fn tr_is_enough(loaded: LoadedTranscript, window: u64) -> bool {
+    !loaded.truncated_large_file || loaded.messages.len() >= TR_ENOUGH_MESSAGES || window >= TR_WIDEST_TAIL_BYTES
+}
+
+priv fn tr_read_jsonl(path: str, provider: AgentProvider, window: u64) -> LoadedTranscript needs { std.sys.Fs } {
+    let tail = match read_file_tail_lines(path, window) {
         .Some(t) => t,
-        .None => return loaded_empty(),
+        .None => return loaded_missing(),
     }
     let out = Vec.new<TranscriptMessage>()
     if tail.text.is_empty() {
@@ -1489,10 +1582,12 @@ priv fn tr_load_jsonl(path: str, provider: AgentProvider) -> LoadedTranscript ne
         }
         i += 1u64
     }
+    let cut = tail.truncated || out.len() > TR_MAX_MESSAGES
     let messages = tr_tail_messages(move out, TR_MAX_MESSAGES)
     LoadedTranscript {
+        unread: messages.is_empty() && tr_has_reply(tail.text),
         messages,
-        truncated_large_file: tail.truncated,
+        truncated_large_file: cut,
         source_bytes: tail.file_size,
     }
 }
@@ -1510,7 +1605,15 @@ priv fn tr_jsonl_line(mut out: Vec<TranscriptMessage>, line: str, provider: Agen
         AgentProvider.Factory => tr_jsonl_pi_factory(mut out, object, fallback_id),
         AgentProvider.Claude => tr_jsonl_claude(mut out, object, fallback_id),
         AgentProvider.CommandCode => tr_jsonl_commandcode(mut out, object, fallback_id),
-        AgentProvider.Grok => tr_generic_json(mut out, object, fallback_id),
+        AgentProvider.Grok => match object.get_view("message") {
+            // A log of Cursor's. Grok's own keep the content next to the role.
+            .Some(message) => {
+                if message.get_view("content") is .Some(content) {
+                    tr_cursor_message(mut out, tr_role(json_str(object, "role")), content, fallback_id)
+                }
+            }
+            .None => tr_generic_json(mut out, object, fallback_id)
+        }
         AgentProvider.Codex => tr_generic_json(mut out, object, fallback_id),
         _ => {}
     }
@@ -1562,6 +1665,8 @@ priv fn tr_jsonl_claude(mut out: Vec<TranscriptMessage>, object: std.json.Value,
 }
 
 priv fn tr_jsonl_commandcode(mut out: Vec<TranscriptMessage>, object: std.json.Value, fallback_id: str) {
+    // Newer versions write the same records as Pi.
+    if tr_has_key(object, "message") { return tr_jsonl_pi_factory(mut out, object, fallback_id) }
     let role = tr_role(json_str(object, "role"))
     if role == TranscriptRole.Event { return }
     let id_base = tr_first_str_or(object, ["id"], fallback_id)
@@ -1629,6 +1734,13 @@ priv fn tr_cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
     }
 }
 
+priv fn tr_cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rows.cell(row, col) {
+        .Some(cell) => cell.as_i64(),
+        .None => .None,
+    }
+}
+
 priv fn tr_cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
     match rows.cell(row, col) {
         .Some(cell) => {
@@ -1644,13 +1756,13 @@ priv fn tr_cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 priv fn tr_load_codex(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
-    if ends_with_ignore_ascii_case(s.source_path, ".jsonl") && tr_path_exists(s.source_path) {
-        return tr_load_codex_rollout(s.source_path)
+    if s.source_path.contains(".jsonl") && log_on_disk(s.source_path) is .Some(path) {
+        return tr_load_codex_rollout(path)
     }
-    match tr_codex_rollout_path(s.session_id) {
-        .Some(path) => tr_load_codex_rollout(path),
-        .None => loaded_empty(),
+    if tr_codex_rollout_path(s.session_id) is .Some(listed) && log_on_disk(listed) is .Some(path) {
+        return tr_load_codex_rollout(path)
     }
+    loaded_missing()
 }
 
 priv fn tr_codex_context_only(text: str) -> bool {
@@ -1809,9 +1921,18 @@ priv fn tr_codex_event_msg(mut fallback_out: Vec<TranscriptMessage>, object: std
 }
 
 priv fn tr_load_codex_rollout(path: str) -> LoadedTranscript needs { std.sys.Fs } {
-    let tail = match read_file_tail_lines(path, TR_CODEX_TAIL_BYTES) {
+    let window = TR_CODEX_TAIL_BYTES
+    loop {
+        let loaded = tr_read_codex_rollout(path, window)
+        if tr_is_enough(loaded, window) { return loaded }
+        window = std.num.min<u64>(window * 4u64, TR_WIDEST_TAIL_BYTES)
+    }
+}
+
+priv fn tr_read_codex_rollout(path: str, window: u64) -> LoadedTranscript needs { std.sys.Fs } {
+    let tail = match read_file_tail_lines(path, window) {
         .Some(t) => t,
-        .None => return loaded_empty(),
+        .None => return loaded_missing(),
     }
     if tail.text.is_empty() {
         return LoadedTranscript {
@@ -1866,6 +1987,7 @@ priv fn tr_load_codex_rollout(path: str) -> LoadedTranscript needs { std.sys.Fs 
     let chosen = if primary.len() > 0u64 { primary } else { fallback_events }
     let messages = tr_tail_messages(move chosen, TR_MAX_MESSAGES)
     LoadedTranscript {
+        unread: messages.is_empty() && tr_has_reply(tail.text),
         messages,
         truncated_large_file: tail.truncated,
         source_bytes: tail.file_size,
@@ -1891,6 +2013,8 @@ priv fn tr_codex_rollout_path(session_id: str) -> Option<str> needs { std.sys.En
 // ---------------------------------------------------------------------------
 
 priv fn tr_load_opencode(s: AgentSession) -> LoadedTranscript needs { std.sys.Env, std.sys.Fs } {
+    let current = tr_opencode_current(path_join(home_directory(), ".local/share/opencode/opencode.db"), s.session_id)
+    if current.messages.len() > 0u64 { return current }
     let db_messages = tr_opencode_db(s)
     if db_messages.len() > 0u64 {
         return LoadedTranscript {
@@ -1904,6 +2028,103 @@ priv fn tr_load_opencode(s: AgentSession) -> LoadedTranscript needs { std.sys.En
         messages: storage_messages,
         truncated_large_file: false,
         source_bytes: 0u64,
+        unread: current.unread,
+    }
+}
+
+// Current versions keep messages in `session_message`, and long replies in `session_part`.
+// Sessions from before that were copied over, so the older tables are only a fallback.
+priv fn tr_opencode_current(db_path: str, session_id: str) -> LoadedTranscript needs { std.sys.Fs } {
+    let out = LoadedTranscript { messages: Vec.new<TranscriptMessage>() }
+    if !tr_path_exists(db_path) { return out }
+    // Until it is known that there is nothing to read.
+    out.unread = true
+    let db = try { bsqlite.Database.open(db_path)? } catch { _ => return out }
+    defer bsqlite.Database.close(move db)
+
+    // Newest first, a page at a time: one message can hold megabytes of tool output.
+    let pages = Vec.new<bsqlite.RowSet>()
+    let count: u64 = 0u64
+    let bytes: u64 = 0u64
+    let before = std.i64.MAX
+    loop {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id), bsqlite.OwnedVal.Int(before)]
+        let sql = "SELECT id, type, time_created, data, seq FROM session_message WHERE session_id = ?1 AND seq < ?2 AND type IN ('user', 'assistant') ORDER BY seq DESC LIMIT ${TR_OPENCODE_PAGE}"
+        let rows = try { db.query_params(sql, params.view_of())? } catch { _ => break }
+        let n = rows.len()
+        if n == 0u64 {
+            out.unread = count > 0u64
+            break
+        }
+        for r in 0u64..n { bytes += (tr_cell_str(rows, r, 3u64) ?? "").len() }
+        before = tr_cell_i64(rows, n - 1u64, 4u64) ?? 0i64
+        count += n
+        pages.push(move rows)
+        if n < TR_OPENCODE_PAGE { break }
+        if count >= TR_MAX_MESSAGES || bytes >= TR_OPENCODE_MAX_BYTES {
+            out.truncated_large_file = true
+            break
+        }
+    }
+
+    for p in 0u64..pages.len() {
+        let rows = pages[pages.len() - 1u64 - p]
+        for k in 0u64..rows.len() {
+            let r = rows.len() - 1u64 - k
+            let id = tr_cell_str(rows, r, 0u64) ?? ""
+            let .Some(data) = json_parse_text(tr_cell_str(rows, r, 3u64) ?? "") else { continue }
+            let timestamp: Option<std.time.Timestamp> = match tr_cell_f64(rows, r, 2u64) {
+                .Some(ms) => timestamp_from_numeric(ms),
+                .None => .None,
+            }
+            if (tr_cell_str(rows, r, 1u64) ?? "") == "user" {
+                if clean_text(json_str(data, "text") ?? "") is .Some(text) {
+                    out.messages.push(tr_plain_message(id, .User, text, timestamp, .None))
+                }
+                continue
+            }
+            tr_opencode_reply(mut out.messages, mut db, id, data, timestamp)
+        }
+    }
+    if out.messages.len() > TR_MAX_MESSAGES {
+        out.truncated_large_file = true
+        out.messages = tr_tail_messages(move out.messages, TR_MAX_MESSAGES)
+    }
+    out
+}
+
+priv fn tr_opencode_reply(
+    mut out: Vec<TranscriptMessage>,
+    mut db: bsqlite.Database,
+    id: str,
+    data: std.json.Value,
+    timestamp: Option<std.time.Timestamp>,
+) needs { std.sys.Fs } {
+    let parts = Vec.new<std.json.Value>()
+    if data.get_view("content") is .Some(content) && content.is_array() {
+        for i in 0u64..content.len() {
+            if content.at_view(i) is .Some(part) { parts.push(part.to_owned()) }
+        }
+    }
+    if parts.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+        let sql = "SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal LIMIT 40"
+        if (try db.query_params(sql, params.view_of())) is .Ok(rows) {
+            for r in 0u64..rows.len() {
+                if json_parse_text(tr_cell_str(rows, r, 0u64) ?? "") is .Some(part) { parts.push(move part) }
+            }
+        }
+    }
+    tr_opencode_messages(mut out, parts.view_of(), .None, .Assistant, id, timestamp, json_str(data, "agent"))
+    // A reply that failed has no content, only the reason.
+    if clean_text(tr_nested_field_str(data, "error", "message") ?? "") is .Some(reason) {
+        out.push(TranscriptMessage {
+            id: "${id}-error",
+            role: .Event,
+            text: reason,
+            timestamp,
+            title: .Some("Error"),
+        })
     }
 }
 
@@ -2096,4 +2317,124 @@ priv fn tr_opencode_storage(session: AgentSession) -> Vec<TranscriptMessage> nee
         tr_opencode_messages(mut out, parts.view_of(), fallback, role, message_id, timestamp, subtitle)
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn tr_said(loaded: LoadedTranscript) -> str {
+    let out = ""
+    for m in loaded.messages { out.push("${m.role.display_name()}: ${m.title ?? m.text}\n") }
+    out
+}
+
+test "a compressed Codex log shows its chat" {
+    provide { std.sys.MemFs } {
+        let log = """
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the build"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fixed."}]}}
+"""
+        std.sys.Fs.write("/r.jsonl.zst", std.compress.zstd.compress(log))?
+        assert tr_said(tr_load_codex_rollout("/r.jsonl.zst")) == "You: Fix the build\nAssistant: Fixed.\n"
+        assert tr_load_codex_rollout("/gone.jsonl").missing
+    }
+}
+
+test "both kinds of Command Code log show their chat" {
+    provide { std.sys.MemFs } {
+        let older = """
+{"role":"user","content":[{"type":"text","text":"Audit it"}]}
+{"role":"assistant","content":[{"type":"text","text":"Done."}]}
+"""
+        let newer = """
+{"type":"session","version":3,"id":"s"}
+{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Audit it"}]}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"Done."}]}}
+"""
+        for log in [older, newer] {
+            std.sys.Fs.write("/c.jsonl", std.bytes.of_str(log))?
+            assert tr_said(tr_load_jsonl("/c.jsonl", .CommandCode)) == "You: Audit it\nAssistant: Done.\n"
+        }
+    }
+}
+
+test "more of a log is read when its end is one huge line" {
+    provide { std.sys.MemFs } {
+        let image = std.text.repeat("A", TR_JSONL_TAIL_BYTES + 10u64)
+        let log = "{\"message\":{\"role\":\"user\",\"content\":\"Look at this\"}}\n{\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"data\":\"${image}\"}]}}\n"
+        std.sys.Fs.write("/i.jsonl", std.bytes.of_str(log))?
+        assert tr_read_jsonl("/i.jsonl", .Claude, TR_JSONL_TAIL_BYTES).messages.is_empty()
+        assert tr_said(tr_load_jsonl("/i.jsonl", .Claude)) == "You: Look at this\n"
+    }
+}
+
+test "current OpenCode sessions show their chat" {
+    provide { std.sys.MemFs } {
+        {
+            let db = bsqlite.Database.open_rw("/o.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)")?
+            let _ = db.exec("CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal))")?
+            let _ = db.exec("""
+INSERT INTO session_message VALUES
+('u1', 's', 'user', 1, 1787923228278, '{"text":"List the files"}'),
+('m1', 's', 'model-switched', 2, 1787923228279, '{}'),
+('a1', 's', 'assistant', 3, 1787923228280, '{"content":[{"type":"reasoning","text":"hm"},{"type":"text","text":"Two files."}]}'),
+('a2', 's', 'assistant', 4, 1787923228281, '{"content":[]}'),
+('a3', 's', 'assistant', 5, 1787923228282, '{"content":[],"error":{"message":"Authentication required."}}'),
+('u2', 'other', 'user', 1, 1787923228283, '{"text":"Not this one"}')
+""")?
+            let _ = db.exec("""
+INSERT INTO session_part VALUES
+('a2', 1, '{"type":"text","text":"That is all."}'),
+('a2', 0, '{"type":"tool","name":"read","state":{"input":{"path":"a.txt"},"content":[{"type":"text","text":"hello"}]}}')
+""")?
+        }
+        let loaded = tr_opencode_current("/o.db", "s")
+        assert tr_said(loaded) == "You: List the files\nAssistant: Two files.\nTool: Tool: read\nAssistant: That is all.\nEvent: Error\n"
+        assert loaded.messages[2u64].text.contains("a.txt")
+        assert loaded.messages[2u64].text.contains("hello")
+        assert tr_opencode_current("/o.db", "unused").messages.is_empty()
+    }
+}
+
+test "a Grok chat shows its tools, or its log when that has more of it" {
+    provide { std.sys.MemFs } {
+        let dir = "/h/.grok/agent-host/sessions/c"
+        save_test_chat(dir, "{}")?
+        let stored = tr_load_stored_chat("/h", dir)
+        assert tr_said(stored) == "You: List the files\nTool: Tool call: Glob\nTool: Tool result: Glob\nAssistant: One file.\n"
+        assert stored.messages[1u64].text.contains("*.md")
+        assert stored.messages[2u64].text.contains("a.md")
+
+        let logs = "/h/.grok/agent-host/projects/p/agent-transcripts/c"
+        std.sys.Fs.make_dir_all(logs)?
+        let log = """
+{"role":"user","message":{"content":[{"type":"text","text":"<user_query>List the files</user_query>"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"[REDACTED]"},{"type":"tool_use","name":"Glob","input":{}}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"One file.\\n\\n[REDACTED]"}]}}
+{"type":"turn_ended","status":"success"}
+{"role":"user","message":{"content":[{"type":"text","text":"<user_query>Delete it</user_query>"}]}}
+"""
+        std.sys.Fs.write("${logs}/c.jsonl", std.bytes.of_str(log))?
+        assert tr_said(tr_load_stored_chat("/h", dir)) == "You: List the files\nTool: Tool call: Glob\nAssistant: One file.\nYou: Delete it\n"
+    }
+}
+
+test "only a session that was read and has no reply counts as empty" {
+    provide { std.sys.MemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let session = AgentSession.new(.Factory, "d", "Droid", "/d.jsonl")
+        // The log is gone.
+        assert !load_transcript(session.clone()).nothing_said
+        for (log, empty) in [
+            ("{\"type\":\"session_start\"}\n", true),
+            ("{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}\n", false),
+            // A reply in a shape we don't know.
+            ("{\"type\":\"session_start\"}\n{\"kind\":\"turn\",\"from\":\"assistant\",\"said\":\"Hi\"}\n", false),
+        ] {
+            std.sys.Fs.write("/d.jsonl", std.bytes.of_str(log))?
+            assert load_transcript(session.clone()).nothing_said == empty
+        }
+    }
 }

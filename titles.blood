@@ -130,7 +130,7 @@ fn asked_text(raw: str) -> str {
 // Names tools give a session before they have a real one.
 fn is_placeholder_title(title: str) -> bool {
     match ascii_lower(std.text.trim(title)) {
-        "" | "new session" | "new chat" | "new conversation" | "untitled" | "json" => true
+        "" | "new session" | "new agent" | "new chat" | "new conversation" | "untitled" | "json" => true
         _ => false
     }
 }

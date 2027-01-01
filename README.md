@@ -1,6 +1,6 @@
 # Catchword
 
-Find, read and resume your coding agent sessions from one Mac window: Claude Code, Codex, OpenCode, Factory Droid, Pi, Command Code and Grok. Everything stays on your Mac.
+Find, read and resume your coding agent sessions from one Mac window: Claude Code, Codex, OpenCode, Factory Droid, Pi, Command Code and Grok (with Cursor's agent, now the same program). Sessions in which nothing was ever said are left out. Everything stays on your Mac.
 
 In old books, the catchword is the word printed at the foot of a page so the reader can pick up where the next one begins.
 

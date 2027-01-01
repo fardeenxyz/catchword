@@ -149,6 +149,27 @@ priv fn db_save_catalog(
     }
 }
 
+// Sends the window its list. The catalog keeps every session, so that a scan can tell what
+// changed; the window gets those with something in them.
+priv fn emit_catalog(
+    mut opt_db: Option<bsqlite.Database>,
+    sessions: [AgentSession],
+    from_cache: bool,
+    scan_seq: u64,
+    ev_sink: std.sync.Sink<WorkerEvent>,
+    wake_w: i32,
+) needs { std.sys.Fs, std.os.Libc } {
+    let listed = match std.mem.replace(mut opt_db, .None) {
+        .Some(db) => {
+            let kept = without_empty_sessions(mut db, sessions)
+            db_put_back(mut opt_db, move db)
+            kept
+        }
+        .None => sessions.to_vec(),
+    }
+    emit_event(ev_sink, wake_w, WorkerEvent.CatalogLoaded { sessions: listed, from_cache, scan_seq })
+}
+
 priv fn db_indexed_stamps(
     mut opt_db: Option<bsqlite.Database>,
 ) -> Option<Map<str, FileStamp>> needs { std.sys.Fs } {
@@ -222,6 +243,7 @@ priv fn session_needs_index(s: AgentSession, stamps: Map<str, FileStamp>) -> boo
 priv fn index_stale_sessions(
     mut opt_db: Option<bsqlite.Database>,
     sessions: [AgentSession],
+    scan_seq: u64,
     cmd_ch: std.sync.Channel<ScanCmd>,
     ev_sink: std.sync.Sink<WorkerEvent>,
     wake_w: i32,
@@ -251,6 +273,7 @@ priv fn index_stale_sessions(
     let batch_bytes: u64 = 0u64
     let done: u64 = 0u64
     let i: u64 = 0u64
+    let found_empty = false
 
     while i < total {
         // Yield immediately on Refresh or shutdown, and fold in any ad-hoc IndexDocs.
@@ -290,6 +313,7 @@ priv fn index_stale_sessions(
         let sess = missing[i]
         let result = load_transcript(sess)
         let doc = search_document_from_transcript(sess, result)
+        found_empty = found_empty || doc.nothing_said
         batch_bytes += doc.body.len()
         batch.push(move doc)
         i += 1u64
@@ -307,6 +331,8 @@ priv fn index_stale_sessions(
         db_upsert_docs(mut opt_db, batch.view_of())
         batch.clear()
     }
+    // These were listed until now.
+    if found_empty { emit_catalog(mut opt_db, sessions, false, scan_seq, ev_sink, wake_w) }
     emit_event(ev_sink, wake_w, WorkerEvent.IndexProgress { done, total })
     IndexYield.Done
 }
@@ -323,11 +349,7 @@ pub fn scanner_worker(
     let loaded = db_load_catalog(mut opt_db)
     let cached_sessions = loaded.sessions
     let cached_watermarks = loaded.watermarks
-    emit_event(ev_sink, wake_w, WorkerEvent.CatalogLoaded {
-        sessions: cached_sessions.clone(),
-        from_cache: true,
-        scan_seq: 0u64,
-    })
+    emit_catalog(mut opt_db, cached_sessions.view_of(), true, 0u64, ev_sink, wake_w)
 
     // Startup Phase 2: parallel incremental scan across all 7 providers.
     emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: true })
@@ -335,11 +357,7 @@ pub fn scanner_worker(
     let startup_res = scan_sessions_incremental(cached_sessions.view_of(), cached_watermarks)
     if startup_res.changed || had_empty_cache {
         db_save_catalog(mut opt_db, startup_res.sessions.view_of(), startup_res.watermarks)
-        emit_event(ev_sink, wake_w, WorkerEvent.CatalogLoaded {
-            sessions: startup_res.sessions.clone(),
-            from_cache: false,
-            scan_seq: 1u64,
-        })
+        emit_catalog(mut opt_db, startup_res.sessions.view_of(), false, 1u64, ev_sink, wake_w)
     }
     cached_sessions = move startup_res.sessions
     cached_watermarks = move startup_res.watermarks
@@ -349,6 +367,7 @@ pub fn scanner_worker(
     let pending_refresh: Option<u64> = match index_stale_sessions(
         mut opt_db,
         cached_sessions.view_of(),
+        1u64,
         cmd_ch,
         ev_sink,
         wake_w,
@@ -401,11 +420,7 @@ pub fn scanner_worker(
                 if res.changed || cached_sessions.is_empty() {
                     db_save_catalog(mut opt_db, res.sessions.view_of(), res.watermarks)
                 }
-                emit_event(ev_sink, wake_w, WorkerEvent.CatalogLoaded {
-                    sessions: res.sessions.clone(),
-                    from_cache: false,
-                    scan_seq: latest_seq,
-                })
+                emit_catalog(mut opt_db, res.sessions.view_of(), false, latest_seq, ev_sink, wake_w)
                 cached_sessions = move res.sessions
                 cached_watermarks = move res.watermarks
                 emit_event(ev_sink, wake_w, WorkerEvent.ScanState { scanning: false })
@@ -413,6 +428,7 @@ pub fn scanner_worker(
                 match index_stale_sessions(
                     mut opt_db,
                     cached_sessions.view_of(),
+                    latest_seq,
                     cmd_ch,
                     ev_sink,
                     wake_w,

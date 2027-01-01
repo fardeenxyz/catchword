@@ -7,7 +7,7 @@ namespace catchword
 // Blood app never depends on or modifies the Swift app's cache or database.
 
 priv const SEARCH_CATALOG_VERSION: i64 = 1i64
-priv const SEARCH_SCHEMA_VERSION: i64 = 2i64
+priv const SEARCH_SCHEMA_VERSION: i64 = 4i64
 priv const SEARCH_BODY_CHAR_LIMIT: u64 = 180_000u64
 priv const SEARCH_MIN_TOKEN_CHARS: u64 = 2u64
 priv const SEARCH_MAX_TOKENS: u64 = 8u64
@@ -75,7 +75,8 @@ priv fn search_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs 
 // Guarded by PRAGMA user_version so already-migrated databases never run DDL
 // or dirty page 1 on open.
 priv fn search_ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if search_user_version(mut db)? >= SEARCH_SCHEMA_VERSION {
+    let version = search_user_version(mut db)?
+    if version >= SEARCH_SCHEMA_VERSION {
         return
     }
     let _ = db.exec("CREATE TABLE IF NOT EXISTS session_search_documents (document_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, title TEXT NOT NULL, source_path TEXT NOT NULL, working_directory TEXT NOT NULL, last_updated REAL NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL)")?
@@ -89,7 +90,18 @@ priv fn search_ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fail
     let _ = db.exec("CREATE TABLE IF NOT EXISTS session_index_stamps (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
     // Preserve already-indexed v1 FTS5 documents so they are not needlessly re-indexed on upgrade.
     let _ = db.exec("INSERT OR IGNORE INTO session_index_stamps(session_id, mtime_ns, size) SELECT session_id, -1, 0 FROM session_search_documents")?
-    let _ = db.exec("PRAGMA user_version = 2")?
+    if version == 2i64 {
+        // Version 2 indexed compressed Codex logs and current OpenCode sessions as empty.
+        // The old text stays searchable until each session has been read again.
+        let _ = db.exec("DELETE FROM catalog_sessions")?
+        let _ = db.exec("DELETE FROM provider_watermarks")?
+        let _ = db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0")?
+    }
+    // Sessions that were read and have nothing in them, with the stamp they had then.
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS empty_sessions (session_id TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL)")?
+    // Earlier versions did not keep track of those, so the ones without text are read again.
+    let _ = db.exec("UPDATE session_index_stamps SET mtime_ns = 0, size = 0 WHERE session_id IN (SELECT session_id FROM session_search_documents WHERE body = '')")?
+    let _ = db.exec("PRAGMA user_version = ${SEARCH_SCHEMA_VERSION}")?
 }
 
 priv fn open_search_writer_at(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
@@ -448,6 +460,7 @@ pub struct SearchDocument {
     pub body: str
     pub source_mtime_ns: i64 = 0i64
     pub source_size: u64 = 0u64
+    pub nothing_said: bool = false
 }
 
 pub fn make_search_document(s: AgentSession, result: TranscriptResult) -> SearchDocument {
@@ -500,7 +513,48 @@ pub fn search_document_from_transcript(s: AgentSession, result: TranscriptResult
         body: body,
         source_mtime_ns: s.source_mtime_ns,
         source_size: s.source_size,
+        nothing_said: result.nothing_said,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Empty sessions
+// ---------------------------------------------------------------------------
+
+priv fn note_empty_sessions_tx(mut tx: bsqlite.Database, docs: [SearchDocument]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for doc in docs {
+        let id: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(doc.session_id)]
+        let _ = tx.exec_params("DELETE FROM empty_sessions WHERE session_id = ?1", id.view_of())?
+        if !doc.nothing_said { continue }
+        let row: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(doc.session_id),
+            bsqlite.OwnedVal.Int(doc.source_mtime_ns),
+            bsqlite.OwnedVal.Int(doc.source_size.to_i64()),
+        ]
+        let _ = tx.exec_params("INSERT INTO empty_sessions(session_id, mtime_ns, size) VALUES(?1, ?2, ?3)", row.view_of())?
+    }
+}
+
+// `sessions` without those known to be empty. One that changed since it was read stays,
+// because someone may have said something in it.
+pub fn without_empty_sessions(mut db: bsqlite.Database, sessions: [AgentSession]) -> Vec<AgentSession> needs { std.sys.Fs } {
+    let empty = Map.new<str, FileStamp>()
+    if (try db.query("SELECT session_id, mtime_ns, size FROM empty_sessions")) is .Ok(rows) {
+        for r in 0u64..rows.len() {
+            let size = cell_i64_opt(rows, r, 2u64) ?? 0i64
+            empty.insert(cell_str_opt(rows, r, 0u64) ?? "", FileStamp {
+                mtime_ns: cell_i64_opt(rows, r, 1u64) ?? 0i64
+                size: if size > 0i64 { size.to_u64() } else { 0u64 }
+            })
+        }
+    }
+    let out = Vec.with_capacity<AgentSession>(sessions.len())
+    for s in sessions {
+        let now = FileStamp { mtime_ns: s.source_mtime_ns, size: s.source_size }
+        if empty.lookup(s.id) is .Some(then) && then == now { continue }
+        out.push(s.clone())
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +662,7 @@ pub fn upsert_search_documents_with_db(mut db: bsqlite.Database, docs: [SearchDo
     let _ = try {
         let _ = db.transaction(|mut tx: bsqlite.Database| {
             search_upsert_rows_tx(mut tx, docs)?
+            note_empty_sessions_tx(mut tx, docs)?
         })?
     } catch {
         _ => ()
@@ -882,8 +937,8 @@ test "sqlite catalog, watermarks, stamps, and FTS5 roundtrip" {
         }
         defer bsqlite.Database.close(move db)
 
-        // Schema version is set to 2.
-        assert (try search_user_version(mut db)) == .Ok(2i64)
+        // A new database is at the current version.
+        assert (try search_user_version(mut db)) == .Ok(SEARCH_SCHEMA_VERSION)
 
         let s1 = AgentSession.new(AgentProvider.Claude, "s1", "Fix Ghostty", "/tmp/s1.jsonl")
         s1.working_directory = .Some("/Users/dev/project")
@@ -960,7 +1015,7 @@ test "sqlite reader open, schema v2 guard, and v1->v2 stamp migration" {
                 .None => { assert false; return }
             }
             defer bsqlite.Database.close(move w)
-            assert (try search_user_version(mut w)) == .Ok(2i64)
+            assert (try search_user_version(mut w)) == .Ok(SEARCH_SCHEMA_VERSION)
             let stamps = indexed_stamps_from_db(mut w)
             assert stamps.lookup("claude|legacy|/tmp/l.jsonl") == .Some(FileStamp { mtime_ns: -1i64, size: 0u64 })
             let hits = search_transcripts_with_db(mut w, "legacy transcript", 10u64)
@@ -978,5 +1033,53 @@ test "sqlite reader open, schema v2 guard, and v1->v2 stamp migration" {
             let hits = search_transcripts_with_db(mut r, "legacy", 10u64)
             assert hits.len() == 1u64
         }
+    }
+}
+
+test "upgrading from version 2 reads every session again" {
+    provide { std.sys.MemFs } {
+        let path = "/v2.sqlite"
+        {
+            let .Some(db) = open_search_writer_at(path) else { assert false; return }
+            defer bsqlite.Database.close(move db)
+            let s = AgentSession.new(.Codex, "c", "Compressed", "/c.jsonl")
+            s.source_mtime_ns = 7i64
+            save_catalog_to_db(mut db, [s.clone()], Map.new<str, FileStamp>())
+            upsert_search_documents_with_db(mut db, [search_document_from_transcript(s, TranscriptResult.empty(.None))])
+            let _ = db.exec("PRAGMA user_version = 2")?
+        }
+        let .Some(db) = open_search_writer_at(path) else { assert false; return }
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT id FROM catalog_sessions")?.len() == 0u64
+        assert indexed_stamps_from_db(mut db).lookup("codex|c|/c.jsonl") == .Some(FileStamp {})
+    }
+}
+
+test "empty sessions are left out until something is said in them" {
+    provide { std.sys.MemFs } {
+        let .Some(db) = open_search_writer_at("/e.sqlite") else { assert false; return }
+        defer bsqlite.Database.close(move db)
+        let empty = AgentSession.new(.Factory, "e", "Opened and closed", "/e.jsonl")
+        empty.source_mtime_ns = 5i64
+        let unread = AgentSession.new(.Factory, "u", "In a new format", "/u.jsonl")
+        let sessions = [empty, unread]
+
+        // Not read yet.
+        assert without_empty_sessions(mut db, sessions).len() == 2u64
+
+        let nothing = TranscriptResult.empty(.None)
+        nothing.nothing_said = true
+        upsert_search_documents_with_db(mut db, [
+            search_document_from_transcript(sessions[0u64], nothing),
+            search_document_from_transcript(sessions[1u64], TranscriptResult.empty(.None)),
+        ])
+        let left = without_empty_sessions(mut db, sessions)
+        assert left.len() == 1u64 && left[0u64].session_id == "u"
+
+        // The log changed: shown at once, before it is read again.
+        sessions[0u64].source_mtime_ns = 6i64
+        assert without_empty_sessions(mut db, sessions).len() == 2u64
+        upsert_search_documents_with_db(mut db, [search_document_from_transcript(sessions[0u64], TranscriptResult.empty(.None))])
+        assert db.query("SELECT session_id FROM empty_sessions")?.len() == 0u64
     }
 }

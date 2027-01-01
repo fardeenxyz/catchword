@@ -344,6 +344,10 @@ pub struct HeadReadResult {
 }
 
 pub fn read_file_head(path: str, max_bytes: u64) -> Option<HeadReadResult> needs { std.sys.Fs } {
+    if path.ends_with(ZST_SUFFIX) {
+        let log = read_zst(path, max_bytes, .Start)?
+        return .Some(HeadReadResult { bytes: log.bytes, file_size: log.total, mtime_ns: log.mtime_ns })
+    }
     let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
     defer { let _ = try std.sys.Fs.close(move fd) }
     let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
@@ -369,42 +373,96 @@ pub struct TailReadResult {
 // Reads the entire file if <= max_bytes, OR the last `max_bytes` aligned to a
 // newline boundary for huge JSONL files so recent messages load in <5 ms.
 pub fn read_file_tail_lines(path: str, max_bytes: u64) -> Option<TailReadResult> needs { std.sys.Fs } {
+    if path.ends_with(ZST_SUFFIX) {
+        let log = read_zst(path, max_bytes, .End)?
+        return .Some(tail_result(log.bytes.view_of(), log.total, log.mtime_ns))
+    }
     let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
     defer { let _ = try std.sys.Fs.close(move fd) }
     let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
-    let truncated = st.len > max_bytes
-    let offset = if truncated { st.len - max_bytes } else { 0u64 }
-    let to_read = if truncated { max_bytes } else { st.len }
+    let to_read = if st.len > max_bytes { max_bytes } else { st.len }
     let buf = std.bytes.Bytes.with_capacity(to_read)
     if to_read > 0u64 {
-        let _ = try { std.sys.Fs.read_at(fd, offset, to_read, mut buf)? } catch { std.sys.IoError { .. } => return .None }
+        let _ = try { std.sys.Fs.read_at(fd, st.len - to_read, to_read, mut buf)? } catch { std.sys.IoError { .. } => return .None }
     }
-    let slice = buf.view_of()
+    .Some(tail_result(buf.view_of(), st.len, st.modified.ns))
+}
+
+// `end` holds the last bytes of a log of `total` bytes.
+priv fn tail_result(end: [u8], total: u64, mtime_ns: i64) -> TailReadResult {
+    let truncated = total > end.len()
     let start: u64 = 0u64
     if truncated {
         // Advance past the first partial line so every parsed JSONL line is intact.
-        let i: u64 = 0u64
-        loop {
-            if i >= slice.len() { break }
-            if slice[i] == 10u8 {
+        for i in 0u64..end.len() {
+            if end[i] == 10u8 {
                 start = i + 1u64
                 break
             }
-            i += 1u64
         }
     }
-    let text = if start < slice.len() {
-        std.text.from_utf8_lossy(slice[start..slice.len()])
-    } else {
-        ""
-    }
-    .Some(TailReadResult {
-        text,
-        file_size: st.len,
-        mtime_ns: st.modified.ns,
-        truncated,
-    })
+    let text = if start < end.len() { std.text.from_utf8_lossy(end[start..end.len()]) } else { "" }
+    TailReadResult { text, file_size: total, mtime_ns, truncated }
 }
+
+// ---------------------------------------------------------------------------
+// Compressed logs
+// ---------------------------------------------------------------------------
+
+// Codex compresses a session's log after a while, and unpacks it again to resume it, so the
+// name in its database can be out of date either way.
+const ZST_SUFFIX: str = ".zst"
+const ZST_CHUNK_BYTES: u64 = 65_536u64
+const ZST_MAX_OUT_BYTES: u64 = 2_147_483_648u64
+
+pub fn log_on_disk(path: str) -> Option<str> needs { std.sys.Fs } {
+    let other = if path.ends_with(ZST_SUFFIX) {
+        path[0u64..path.len() - ZST_SUFFIX.len()].clone()
+    } else {
+        "${path}${ZST_SUFFIX}"
+    }
+    for p in [path.clone(), other] {
+        if (try std.sys.Fs.stat(p)) is .Ok(st) && st.len > 0u64 { return .Some(p.clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum LogPart { Start, End }
+
+priv struct ZstRead {
+    bytes: Vec<u8>
+    total: u64
+    mtime_ns: i64
+}
+
+// Holds at most about twice `max_bytes` plus one chunk's worth of output. A damaged file
+// gives what could be read before the damage.
+priv fn read_zst(path: str, max_bytes: u64, part: LogPart) -> Option<ZstRead> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    let dec = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: ZST_MAX_OUT_BYTES })
+    let out = Vec.new<u8>()
+    let at: u64 = 0u64
+    while at < st.len {
+        let n = std.num.min<u64>(ZST_CHUNK_BYTES, st.len - at)
+        let chunk = std.bytes.Bytes.with_capacity(n)
+        let _ = try { std.sys.Fs.read_at(fd, at, n, mut chunk)? } catch { std.sys.IoError { .. } => break }
+        if chunk.is_empty() { break }
+        at += chunk.len()
+        let _ = try { dec.push(chunk.view_of(), mut out)? } catch { _ => break }
+        if part == .Start && out.len() > max_bytes { break }
+        if part == .End && out.len() > max_bytes * 2u64 { out = last_bytes(out.view_of(), max_bytes) }
+    }
+    let total = dec.bytes_out()
+    if out.len() > max_bytes {
+        out = if part == .End { last_bytes(out.view_of(), max_bytes) } else { out[0u64..max_bytes].to_vec() }
+    }
+    .Some(ZstRead { bytes: out, total, mtime_ns: st.modified.ns })
+}
+
+priv fn last_bytes(all: [u8], n: u64) -> Vec<u8> { all[all.len() - n..all.len()].to_vec() }
 
 // ---------------------------------------------------------------------------
 // Shell / paths / executables
@@ -1036,4 +1094,36 @@ pub fn json_array_at(v: std.json.Value, index: u64) -> Option<std.json.Value> {
 pub fn value_prefix8(s: str) -> str {
     let b = char_boundary_at(s, 8u64)
     if b >= s.len() { s.clone() } else { s[0..b].clone() }
+}
+
+test "a compressed log reads like the plain one" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        for i in 0u64..20_000u64 { log.push("{\"line\":${i}}\n") }
+        std.sys.Fs.write("/plain.jsonl", std.bytes.of_str(log))?
+        std.sys.Fs.write("/packed.jsonl.zst", std.compress.zstd.compress(log))?
+
+        for size in [1_000u64, 50_000u64, 10_000_000u64] {
+            let .Some(plain) = read_file_tail_lines("/plain.jsonl", size) else { assert false; return }
+            let .Some(packed) = read_file_tail_lines("/packed.jsonl.zst", size) else { assert false; return }
+            assert packed.text == plain.text
+            assert packed.file_size == plain.file_size
+            assert packed.truncated == plain.truncated
+
+            let .Some(plain_head) = read_file_head("/plain.jsonl", size) else { assert false; return }
+            let .Some(packed_head) = read_file_head("/packed.jsonl.zst", size) else { assert false; return }
+            assert packed_head.bytes == plain_head.bytes
+        }
+    }
+}
+
+test "a log is found whichever way it is stored" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/plain.jsonl", std.bytes.of_str("x"))?
+        std.sys.Fs.write("/packed.jsonl.zst", std.bytes.of_str("x"))?
+        assert log_on_disk("/plain.jsonl") == .Some("/plain.jsonl")
+        assert log_on_disk("/plain.jsonl.zst") == .Some("/plain.jsonl")
+        assert log_on_disk("/packed.jsonl") == .Some("/packed.jsonl.zst")
+        assert log_on_disk("/gone.jsonl") == .None
+    }
 }
