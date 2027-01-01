@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Catchword — All your coding agent chats, in one Mac window</title>
+  <meta name="description" content="Find, read, and resume your local sessions from Claude Code, Codex, OpenCode, Factory Droid, Pi, Command Code, and Grok. Everything stays on your Mac." />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Catchword" />
+  <meta property="og:description" content="Find, read, and resume your local coding agent sessions in one Mac window. Nothing leaves your machine." />
+  <meta property="og:url" content="https://fardeenxyz.github.io/catchword/" />
+  <meta property="og:image" content="https://fardeenxyz.github.io/catchword/assets/og-image.png" />
+  <meta property="og:image:alt" content="Catchword macOS app showing a sidebar of coding agent sessions and a rendered transcript" />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Catchword" />
+  <meta name="twitter:description" content="Find, read, and resume your local coding agent sessions in one Mac window." />
+  <meta name="twitter:image" content="https://fardeenxyz.github.io/catchword/assets/og-image.png" />
+
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+  <style>
+    :root {
+      --bg: #161616;
+      --surface: #1c1c1c;
+      --raised: #242424;
+      --hairline: #2a2a2a;
+      --outline: #3a3a3a;
+      --ink: #ededed;
+      --ink-body: #d9d9d9;
+      --ink-2: #a3a3a3;
+      --ink-3: #8a8a8a;
+      --primary: #ededed;
+      --primary-hover: #ffffff;
+      --primary-ink: #161616;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink-body);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      font-size: 15px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 24px 0;
+      border-bottom: 1px solid var(--hairline);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .brand img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      display: block;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 13px;
+    }
+
+    .nav-links a {
+      color: var(--ink-2);
+      transition: color 0.12s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--ink);
+    }
+
+    .hero {
+      padding: 64px 0 28px;
+      text-align: center;
+    }
+
+    .hero h1 {
+      margin: 0 auto 16px;
+      max-width: 680px;
+      font-size: clamp(32px, 5vw, 48px);
+      line-height: 1.08;
+      font-weight: 650;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+
+    .hero p.lead {
+      margin: 0 auto 28px;
+      max-width: 540px;
+      font-size: 17px;
+      line-height: 1.5;
+      color: var(--ink-2);
+    }
+
+    .agent-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px 18px;
+      margin: 0 auto 28px;
+      max-width: 760px;
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+
+    .agent {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+    }
+
+    .agent img {
+      width: 15px;
+      height: 15px;
+      display: block;
+      object-fit: contain;
+      flex: 0 0 15px;
+    }
+
+    .cta-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 40px;
+      padding: 0 20px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: var(--primary-ink);
+      font-size: 14px;
+      font-weight: 600;
+      transition: background 0.12s ease;
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 40px;
+      padding: 0 16px;
+      border-radius: 8px;
+      background: transparent;
+      border: 1px solid var(--outline);
+      color: var(--ink-2);
+      font-size: 14px;
+      font-weight: 500;
+      transition: border-color 0.12s ease, color 0.12s ease;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--ink-3);
+      color: var(--ink);
+    }
+
+    .meta {
+      margin-top: 14px;
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    .shot {
+      margin: 36px 0 44px;
+      border-radius: 12px;
+      border: 1px solid var(--hairline);
+      overflow: hidden;
+      background: var(--surface);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    }
+
+    .shot img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 28px;
+      padding: 40px 0;
+      border-top: 1px solid var(--hairline);
+      border-bottom: 1px solid var(--hairline);
+    }
+
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--ink-2);
+      line-height: 1.55;
+    }
+
+    .shortcuts {
+      margin-top: 8px;
+      font-size: 13px;
+      color: var(--ink-2);
+      line-height: 1.7;
+    }
+
+    kbd {
+      display: inline-block;
+      padding: 1px 5px;
+      margin: 0 1px;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 11px;
+      color: var(--ink);
+      background: var(--raised);
+      border: 1px solid var(--outline);
+      border-radius: 4px;
+    }
+
+    .install {
+      margin: 32px 0 0;
+      font-size: 13px;
+      color: var(--ink-2);
+      text-align: center;
+    }
+
+    .install code {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 12px;
+      color: var(--ink);
+      background: var(--raised);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    footer {
+      padding: 36px 0 48px;
+      font-size: 13px;
+      color: var(--ink-3);
+    }
+
+    .footer-quote {
+      margin: 0 0 14px;
+      max-width: 600px;
+      color: var(--ink-2);
+      font-style: italic;
+    }
+
+    .footer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .footer-row a {
+      color: var(--ink-2);
+    }
+
+    .footer-row a:hover {
+      color: var(--ink);
+    }
+
+    @media (max-width: 720px) {
+      .hero { padding: 48px 0 24px; }
+      .grid { grid-template-columns: 1fr; gap: 22px; padding: 32px 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="./">
+        <img src="assets/icon.svg" alt="Catchword" />
+        <span>Catchword</span>
+      </a>
+      <nav class="nav-links">
+        <a href="https://github.com/fardeenxyz/catchword/releases">Releases</a>
+        <a href="https://github.com/fardeenxyz/catchword/issues">Issues</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>Stop digging through terminal tabs for old chats.</h1>
+        <p class="lead">
+          Catchword puts every local coding agent session in one searchable Mac window. Read the thread, grab the command, and pick up where you left off.
+        </p>
+
+        <div class="agent-strip" aria-label="Supported coding agents">
+          <span class="agent"><img src="assets/logos/claude.svg" alt="" />Claude Code</span>
+          <span class="agent"><img src="assets/logos/codex.svg" alt="" />Codex</span>
+          <span class="agent"><img src="assets/logos/opencode.svg" alt="" />OpenCode</span>
+          <span class="agent"><img src="assets/logos/factory.svg" alt="" />Factory Droid</span>
+          <span class="agent"><img src="assets/logos/pi.svg" alt="" />Pi</span>
+          <span class="agent"><img src="assets/logos/commandcode.svg" alt="" />Command Code</span>
+          <span class="agent"><img src="assets/logos/grok.svg" alt="" />Grok / Cursor</span>
+        </div>
+
+        <div class="cta-row">
+          <a class="btn-primary" href="https://github.com/fardeenxyz/catchword/releases/download/v0.1.2/Catchword-0.1.2-arm64.dmg">
+            Download for macOS
+          </a>
+          <a class="btn-secondary" href="https://github.com/fardeenxyz/catchword/releases/tag/v0.1.2">
+            Release notes
+          </a>
+        </div>
+        <div class="meta">
+          v0.1.2 &middot; 1.8 MB DMG &middot; macOS 15.0+ &middot; Apple Silicon
+        </div>
+      </section>
+
+      <div class="shot">
+        <img src="assets/main-window.png" alt="Catchword main window showing sessions sidebar with demo chats and a rendered transcript" />
+      </div>
+
+      <section class="grid">
+        <div class="card">
+          <h2>It stays on your Mac</h2>
+          <p>
+            No login, no sync, no telemetry. Catchword reads the session folders you already have and keeps a small local search index in Application Support.
+          </p>
+        </div>
+        <div class="card">
+          <h2>Made to stay out of the way</h2>
+          <p>
+            It's a 2 MB native app that opens right away, uses the SQLite built into macOS, and drops spare frames when nothing on screen is moving.
+          </p>
+        </div>
+        <div class="card">
+          <h2>Built for the keyboard</h2>
+          <p class="shortcuts">
+            <kbd>&uarr;</kbd> <kbd>&darr;</kbd> browse &middot;
+            <kbd>&#8984;I</kbd> session info &middot;
+            <kbd>&#8984;R</kbd> refresh &middot;
+            <kbd>&#8984;&#8617;</kbd> resume in Ghostty &middot;
+            <kbd>&#8679;&#8984;C</kbd> copy command
+          </p>
+        </div>
+      </section>
+
+      <p class="install">
+        Open the DMG and drag <code>Catchword.app</code> into <code>Applications</code>. Resuming opens directly in Ghostty if you have it installed.
+      </p>
+    </main>
+
+    <footer>
+      <p class="footer-quote">
+        In old books, the catchword is the word printed at the foot of a page so the reader can pick up where the next one begins.
+      </p>
+      <div class="footer-row">
+        <span>&copy; 2027 Fardeen Khan</span>
+        <a href="https://github.com/fardeenxyz/catchword">GitHub</a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
