@@ -329,6 +329,32 @@ priv fn tr_flush_paragraph(mut blocks: Vec<ChatBlock>, mut para_buf: std.bytes.B
     para_buf.clear()
 }
 
+// Group consecutive lines at the same depth. Cap the visual indent at two
+// levels so deeply quoted mail still has room in narrow user bubbles.
+priv fn tr_quote_line(mut parts: Vec<QuotePart>, line: str, mut gap: bool) {
+    let bytes: [u8] = line
+    let i = 0u64
+    let depth = 0u64
+    while i < bytes.len() && bytes[i] == '>' {
+        depth += 1u64
+        i += 1u64
+        if i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1u64 }
+    }
+    if i == bytes.len() {
+        gap = !parts.is_empty()
+        return
+    }
+    let nested = depth > 1u64
+    let n = parts.len()
+    if n > 0u64 && !gap && parts[n - 1u64].nested == nested {
+        parts[n - 1u64].text.push("\n")
+        parts[n - 1u64].text.push(line[i..])
+    } else {
+        parts.push(QuotePart { text: line[i..].clone(), nested, paragraph_break: gap })
+    }
+    gap = false
+}
+
 priv fn tr_flush_code(
     mut blocks: Vec<ChatBlock>,
     mut code_buf: std.bytes.Bytes,
@@ -382,8 +408,11 @@ priv fn tr_parse_chat_blocks(text: str) -> Vec<ChatBlock> {
     let bytes: [u8] = text
     let len = bytes.len()
     let para_buf = std.bytes.Bytes.with_capacity(256u64)
+    let parts = Vec.new<QuotePart>()
+    let gap = false
     let code_buf = std.bytes.Bytes.with_capacity(256u64)
     let in_code = false
+    let fence = ""
     let code_lang = ""
     let code_lines: u64 = 0u64
     let code_truncated = false
@@ -395,8 +424,14 @@ priv fn tr_parse_chat_blocks(text: str) -> Vec<ChatBlock> {
             let line_end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
             let line = text[start..line_end]
             let trimmed = std.text.trim(line)
+            let chars: [u8] = trimmed
+            let heading = if trimmed.starts_with("#") { run_len(chars, 0u64, chars.len()) } else { 0u64 }
+            if !trimmed.starts_with(">") {
+                if !parts.is_empty() { blocks.push(ChatBlock.Quote { parts: std.mem.take(mut parts) }) }
+                gap = false
+            }
             if in_code {
-                if trimmed.starts_with("```") {
+                if trimmed.starts_with(fence) && run_len(chars, 0u64, chars.len()) == chars.len() {
                     tr_flush_code(mut blocks, mut code_buf, code_lang, code_truncated)
                     in_code = false
                     code_lang = ""
@@ -424,11 +459,16 @@ priv fn tr_parse_chat_blocks(text: str) -> Vec<ChatBlock> {
                         code_lines += 1u64
                     }
                 }
-            } else if trimmed.starts_with("```") {
+            } else if trimmed.starts_with(">") {
                 tr_flush_paragraph(mut blocks, mut para_buf)
-                let rest = trimmed[3u64..]
+                tr_quote_line(mut parts, trimmed, mut gap)
+            } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                tr_flush_paragraph(mut blocks, mut para_buf)
+                let width = run_len(chars, 0u64, chars.len())
+                fence = trimmed[0u64..width].clone()
+                let rest = trimmed[width..]
                 let close_opt: Option<u64> = try {
-                    Option<u64>.Some(rest.find("```")?)
+                    Option<u64>.Some(rest.find(fence)?)
                 } catch {
                     std.NotFound {} => .None
                 }
@@ -452,31 +492,11 @@ priv fn tr_parse_chat_blocks(text: str) -> Vec<ChatBlock> {
                 }
             } else if trimmed.is_empty() {
                 tr_flush_paragraph(mut blocks, mut para_buf)
-            } else if trimmed.starts_with("#### ") {
+            } else if heading > 0u64 && heading <= 6u64 && heading < trimmed.len() && chars[heading] == ' ' {
                 tr_flush_paragraph(mut blocks, mut para_buf)
-                let htext = std.text.trim(trimmed[5u64..])
-                if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 3u8, text: htext.clone() })
-                }
-            } else if trimmed.starts_with("### ") {
-                tr_flush_paragraph(mut blocks, mut para_buf)
-                let htext = std.text.trim(trimmed[4u64..])
-                if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 3u8, text: htext.clone() })
-                }
-            } else if trimmed.starts_with("## ") {
-                tr_flush_paragraph(mut blocks, mut para_buf)
-                let htext = std.text.trim(trimmed[3u64..])
-                if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 2u8, text: htext.clone() })
-                }
-            } else if trimmed.starts_with("# ") {
-                tr_flush_paragraph(mut blocks, mut para_buf)
-                let htext = std.text.trim(trimmed[2u64..])
-                if !htext.is_empty() {
-                    blocks.push(ChatBlock.Heading { level: 1u8, text: htext.clone() })
-                }
-            } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                let htext = std.text.trim(trimmed[heading..])
+                blocks.push(ChatBlock.Heading { level: std.num.min<u64>(heading, 3u64).to_u8(), text: htext.clone() })
+            } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
                 tr_flush_paragraph(mut blocks, mut para_buf)
                 let btext = std.text.trim(trimmed[2u64..])
                 if !btext.is_empty() {
@@ -500,11 +520,12 @@ priv fn tr_parse_chat_blocks(text: str) -> Vec<ChatBlock> {
     if in_code {
         tr_flush_code(mut blocks, mut code_buf, code_lang, code_truncated)
     }
+    if !parts.is_empty() { blocks.push(ChatBlock.Quote { parts: move parts }) }
     tr_flush_paragraph(mut blocks, mut para_buf)
 
     if blocks.len() == 0u64 {
         let trimmed = std.text.trim(text)
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !trimmed.starts_with(">") {
             blocks.push(ChatBlock.Paragraph { text: trimmed.clone() })
         }
     }
@@ -555,6 +576,13 @@ priv fn tr_estimate_turn_height(blocks: [ChatBlock]) -> f32 {
             }
             ChatBlock.Paragraph { text } => {
                 h += tr_est_wrapped_lines(text, 74u64) * 20.0f32 + 10.0f32
+            }
+            ChatBlock.Quote { parts } => {
+                h += 16.0f32
+                for part in parts {
+                    if part.paragraph_break { h += 12.0f32 }
+                    h += tr_est_wrapped_lines(part.text, 70u64) * 22.0f32
+                }
             }
             ChatBlock.Bullet { text } => {
                 h += tr_est_wrapped_lines(text, 70u64) * 20.0f32 + 6.0f32
@@ -1926,11 +1954,12 @@ priv fn tr_read_codex_rollout(path: str, window: u64) -> LoadedTranscript needs 
     }
     let .Some(log) = end else { return loaded_missing() }
     let chosen = if primary.is_empty() { fallback_events } else { primary }
+    let cut = log.truncated || chosen.len() > TR_MAX_MESSAGES
     let messages = tr_tail_messages(move chosen, TR_MAX_MESSAGES)
     LoadedTranscript {
         unread: messages.is_empty() && replied,
         messages,
-        truncated_large_file: log.truncated,
+        truncated_large_file: cut,
         source_bytes: log.file_size,
     }
 }

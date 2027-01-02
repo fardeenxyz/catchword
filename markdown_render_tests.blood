@@ -1,0 +1,59 @@
+namespace catchword
+
+priv fn draw_markdown_fixture(state: AppState, mut v: ui.View<Msg>) {
+    draw(0u64, state, mut v)
+}
+
+test "a launch post quote renders without markers in the chat pane" {
+    let source = """
+## My pick for Catchword
+
+> Introducing Catchword.
+>
+> A free, open-source Mac app to find and resume your coding agent sessions.
+>
+> → Search across 7 coding agents
+> → Find conversations from a word you remember
+> → Resume directly in your terminal
+> → Everything stays on your Mac
+>
+> 2 MB. No accounts. No telemetry.
+
+[Download](https://example.org)
+"""
+    for width in [800.0f32, 1200.0f32] {
+        let app = AppState { win_h: 900.0 }
+        let sessions = Vec.new<AgentSession>()
+        sessions.push(AgentSession.new(AgentProvider.Codex, "sample", "Title", "/tmp/sample.jsonl"))
+        bootstrap_state(mut app, move sessions)
+        let msgs = Vec.new<TranscriptMessage>()
+        msgs.push(TranscriptMessage { id: "post", role: .Assistant, text: source.clone() })
+        app.transcript.items = build_chat_items(msgs.view_of(), AgentProvider.Codex, 0i64)
+        rebuild_chat_vlist(mut app)
+        let scene = ui.Scene.open<Msg>(512, width, 900.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw_markdown_fixture)
+        let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert shown.contains("My pick for Catchword")
+        assert shown.contains("Introducing Catchword.")
+        assert shown.contains("→ Search across 7 coding agents")
+        assert shown.contains("2 MB. No accounts. No telemetry.")
+        assert shown.contains("Download")
+        assert !shown.contains("> Introducing") && !shown.contains("> →") && !shown.contains("> 2 MB")
+    }
+}
+
+test "quoted titles show the link label and preserve ordinary comparisons" {
+    assert session_title_text("> [Preview](https://example.org) the **post**") == "Preview the post"
+    assert session_title_text("A > B") == "A > B"
+}
+
+test "long and tilde fences protect quote markers and shorter backtick examples" {
+    for fence in ["~~~~", "````"] {
+        let blocks = tr_parse_chat_blocks("${fence}md\n```\n> example\n```\n${fence}\n##### Details\n+ item")
+        assert blocks.len() == 3u64
+        assert blocks[0] == ChatBlock.Code { lang: "md", text: "```\n> example\n```" }
+        assert blocks[1] == ChatBlock.Heading { level: 3u8, text: "Details" }
+        assert blocks[2] == ChatBlock.Bullet { text: "item" }
+    }
+}

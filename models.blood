@@ -206,8 +206,16 @@ pub struct TranscriptMessage {
 
 // Pre-structured document blocks for fast, clean chat rendering (computed off UI thread).
 @derive(Eq)
+pub struct QuotePart {
+    pub text: str
+    pub nested: bool
+    pub paragraph_break: bool
+}
+
+@derive(Eq)
 pub enum ChatBlock {
     Paragraph { text: str }
+    Quote { parts: Vec<QuotePart> }
     Heading { level: u8, text: str }
     Code { lang: str, text: str }
     Bullet { text: str }

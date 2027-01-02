@@ -4,7 +4,7 @@ namespace catchword
 // Follows the GitHub /releases/latest redirect without hitting the JSON API
 // or bundling an HTTP/TLS stack.
 
-pub const APP_VERSION: str = "0.1.6"
+pub const APP_VERSION: str = "0.1.7"
 pub const RELEASES_LATEST_URL: str = "https://github.com/fardeenxyz/catchword/releases/latest"
 pub const RELEASES_TAG_PREFIX: str = "https://github.com/fardeenxyz/catchword/releases/tag/v"
 

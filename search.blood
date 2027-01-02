@@ -453,9 +453,12 @@ pub fn search_document_from_transcript(s: AgentSession, result: TranscriptResult
         .Some(ts) => timestamp_ref_seconds(ts),
         .None => 0.0f64,
     }
-    let message_count: i64 = match s.message_count {
-        .Some(n) => n,
-        .None => result.messages.len().to_i64(),
+    // Count the whole loaded conversation even when the search body hit its character limit.
+    let message_count = 0i64
+    for m in result.messages {
+        if m.kind is .Chat && (m.role is .User || m.role is .Assistant) && !std.text.trim(m.text).is_empty() {
+            message_count += 1i64
+        }
     }
     let working_directory: str = match s.working_directory {
         .Some(dir) => dir.clone(),

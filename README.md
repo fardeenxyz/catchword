@@ -52,8 +52,8 @@ Requires macOS 15.0 or later on Apple Silicon. Building from source requires [Bl
 ## UI & Shortcuts
 
 - **Two panes:** a 296 pt sidebar (search, tool filter, sessions grouped by date) and the transcript. Session details open in a popover under the info button (`⌘I`).
-- **Transcript:** your messages sit in a bubble on the right and replies are plain text. Inline code, emphasis, links, lists, tables and code blocks are rendered. Tool calls collapse to one line.
-- **Logos:** provider SVGs are stored in `assets/logos/` (origins, checksums, and modifications in `assets/logos/SOURCES.md`). Embedded copies in `logos.blood` adjust viewBoxes and fills for dark/light surfaces, alongside Simple Icons / Dashboard Icons marks for Ghostty, Cursor, Rex, and Zed.
+- **Transcript:** your messages sit in a bubble on the right and replies are plain text. Inline code, emphasis, links, lists, quotes, tables and code blocks are rendered. Tool calls collapse to one line.
+- **Logos:** provider logos (SVG, and a PNG for Antigravity) are stored in `assets/logos/` (origins, checksums, and modifications in `assets/logos/SOURCES.md`). Embedded copies in `logos.blood` adjust viewBoxes and fills for dark/light surfaces, alongside Simple Icons / Dashboard Icons marks for Ghostty, Cursor, Rex, and Zed.
 - **Tokens:** colors, type sizes and shared controls live in `ui_theme.blood`.
 - **Keyboard shortcuts:** `↑`/`↓` navigate sessions · `⌘I` show session info · `⌘R` refresh · `⌘↩` resume in preferred terminal (Ghostty or Rex) · `⇧⌘↩` resume in new window/session · `⇧⌘C` copy resume command · `Esc` close a popover or clear search.
 

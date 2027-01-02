@@ -32,10 +32,41 @@ test "columns follow the rule line's alignment" {
     assert t.align[2u64] == CellAlign.End
 }
 
+test "spaced rules and rows without leading bars make a table" {
+    assert has_table("| A | B |\n| --- | --- |\n| 1 | 2 |")
+    assert has_table("| A |\n| :---: |\n| 1 |")
+    assert table_text("A | B\n--- | ---\nx | y") == "2: A/B/x/y"
+    assert table_text("A | B\n--- | ---\nx \\| y | z") == "2: A/B/x | y/z"
+}
+
+test "escaped pipes inside inline code stay in their cell" {
+    assert table_text("| `a \\| b` | c |\n|---|---|\n| 1 | 2 |") == "2: `a | b`/c/1/2"
+    assert table_text("| A | B |\n|---|---|\n| a \\\\| b | c |") == "2: A/B/a \\\\/b"
+}
+
+test "a delimiter row needs hyphens in every cell" {
+    assert table_text("| A | B |\n| - | : |\n| 1 | 2 |") == "none"
+    assert table_text("| A | B |\n| --- | :---: |\n| 1 | 2 |") == "2: A/B/1/2"
+}
+
+test "text around a table with a bar in inline code keeps its place" {
+    let src = "escape \\| only\nRun `a|b` first\nA | B\n--- | ---\n1 | 2\nAfter"
+    let .Some(t) = next_table(src, 0u64) else { assert false; return }
+    assert has_table(src)
+    assert src[0u64..t.start] == "escape \\| only\nRun `a|b` first\n"
+    assert src[t.end..] == "\nAfter"
+}
+
 test "narrow columns keep their width when the rest must wrap" {
     let fits = table_widths([100.0, 200.0], 400.0)
     assert fits[0u64] == 100.0 && fits[1u64] == 200.0
     let tight = table_widths([60.0, 900.0, 700.0], 560.0)
     assert tight[0u64] == 60.0
     assert tight[1u64] == 250.0 && tight[2u64] == 250.0
+}
+
+test "pipes in code spans neither split cells nor absorb following prose" {
+    let src = "A | B\n--- | ---\n1 | `a | b`\nTry `cat a | sort`"
+    assert table_text(src) == "2: A/B/1/`a | b`"
+    assert !has_table("| A | B |\n| -:- | --- |")
 }

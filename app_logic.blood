@@ -177,7 +177,19 @@ priv fn format_title_display(s: str, max_chars: u64) -> str {
     text
 }
 
-pub fn session_row_title(s: AgentSession) -> str { format_title_display(s.title, ROW_TITLE_MAX_CHARS) }
+// The first prompt can become a plain-text title. Keep the source intact for search.
+fn session_title_text(title: str) -> str {
+    let trimmed = std.text.trim(title)
+    let text = trimmed
+    while text.starts_with("> ") { text = std.text.trim(text[2u64..]) }
+    if text.contains("](") || text.contains("**") || text.contains("`") {
+        let parsed = rich_parse(text)
+        if !parsed.text.is_empty() { return parsed.text }
+    }
+    text.clone()
+}
+
+pub fn session_row_title(s: AgentSession) -> str { format_title_display(session_title_text(s.title), ROW_TITLE_MAX_CHARS) }
 
 // Empty when the session has no folder.
 pub fn session_folder(s: AgentSession) -> str {

@@ -1,0 +1,24 @@
+namespace catchword
+
+priv fn codex_log(count: u64) -> str {
+    let out = ""
+    for i in 0u64..count {
+        out.push("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Message ${i}\"}]}}\n")
+    }
+    out
+}
+
+test "a Codex chat cut to the newest messages says so" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/long.jsonl", codex_log(TR_MAX_MESSAGES + 20u64))?
+        let long = tr_load_codex_rollout("/long.jsonl")
+        assert long.messages.len() == TR_MAX_MESSAGES
+        assert long.messages[0u64].text == "Message 20"
+        assert long.truncated_large_file
+
+        std.sys.write_text("/whole.jsonl", codex_log(TR_MAX_MESSAGES))?
+        let whole = tr_load_codex_rollout("/whole.jsonl")
+        assert whole.messages.len() == TR_MAX_MESSAGES
+        assert !whole.truncated_large_file
+    }
+}

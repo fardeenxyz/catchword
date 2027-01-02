@@ -66,6 +66,53 @@ test "inline code, links and emphasis" {
     assert marked("_id stays, _that one_ leans") == "_id stays, {that one} leans"
 }
 
+test "escaped punctuation renders as its character outside code" {
+    let rt = rich_parse("\\*escaped\\*")
+    assert rt.text == "*escaped*"
+    assert rt.styled
+    assert marked("\\*escaped\\*") == "*escaped*"
+    assert marked("a \\. b \\- c") == "a . b - c"
+    assert marked("\\\\*em*") == "\\{em}"
+    assert marked("*a \\* b*") == "{a * b}"
+    assert marked("[a\\]b](https://a.dev)") == "[a]b]"
+    assert marked("\\`not code\\`") == "`not code`"
+    assert marked("`a\\*b`") == "<a\\*b>"
+}
+
+test "escaped image and autolink markers stay literal" {
+    assert marked("\\![shot](a.png)") == "![shot]"
+    assert targets("\\![shot](a.png)") == "a.png"
+    assert marked("\\<https://a.dev>") == "<[https://a.dev]>"
+    assert targets("\\<https://a.dev>") == "https://a.dev"
+}
+
+test "emphasis and links parse next to code, links and each other" {
+    assert marked("**[docs](https://a.dev)**") == "[{{docs}}]"
+    assert marked("[docs](https://a.dev)*em*") == "[docs]{em}"
+    assert marked("`x`[docs](https://a.dev)") == "<x>[docs]"
+    assert marked("`x`**bold**") == "<x>{{bold}}"
+    assert marked("`x`*em*") == "<x>{em}"
+    assert marked("[a](https://a.dev)[b](https://b.dev)") == "[a][b]"
+}
+
+test "links accept quoted titles with escapes, either quote, and trailing spaces" {
+    assert marked("[a](https://a.dev 'title' )") == "[a]"
+    assert marked("[a](https://a.dev 'it\\'s')") == "[a]"
+    assert targets("[a](https://a.dev 'it\\'s' )") == "https://a.dev"
+}
+
+test "an escaped numbered marker stays plain text" {
+    let rt = rich_parse("1\\. not a list")
+    assert rt.text == "1. not a list"
+    assert !rt.lines[0u64].hangs
+}
+
+test "code trims one edge space only when the span has other text" {
+    assert marked("`  x  `") == "< x >"
+    assert marked("`   `") == "<   >"
+    assert marked("`  `") == "<  >"
+}
+
 test "markers that are ordinary text stay literal" {
     let literal = [
         "snake_case_name and other_name"
@@ -81,7 +128,7 @@ test "markers that are ordinary text stay literal" {
         "int *p, *q;"
         "handlers[name](event)"
         "[1] and [x] and [name](event)"
-        "\\*escaped\\*"
+        "C:\\Users\\A\\b"
         "a *b\nc* d"
         "`open\nclose`"
         ""
@@ -98,6 +145,8 @@ test "only text with a possible marker is parsed" {
     assert rich_candidate("a `b`")
     assert rich_candidate("see [a](b)")
     assert rich_candidate("intro\n  1. one")
+    assert rich_candidate("a \\. b")
+    assert !rich_candidate("C:\\Users\\A")
     assert !rich_candidate("")
 }
 
@@ -422,6 +471,8 @@ test "bare web addresses are links" {
     assert marked("[open](https://a.dev") == "[open]([https://a.dev]"
     assert marked("https://a.dev/a_b_c?d=*") == "[https://a.dev/a_b_c?d=]*"
     assert marked("https:// and xhttps://a.dev") == "https:// and xhttps://a.dev"
+    assert marked("http://a") == "[http://a]"
+    assert marked("HTTP://A.DEV") == "[HTTP://A.DEV]"
     assert marked("`https://a.dev`") == "<https://a.dev>"
     assert targets("[https://a.dev](https://b.dev)") == "https://b.dev"
 }
@@ -448,4 +499,28 @@ test "clicking a link's words sends where it goes, and the words around it do no
     w.input_with(mut app, .Down { x: at.x + at.w * 0.5, y: at.y + 8.0 }, pane_draw, pane_on)
     w.input_with(mut app, .Up { x: at.x + at.w * 0.5, y: at.y + 8.0 }, pane_draw, pane_on)
     assert app.query == "https://a.dev"
+}
+
+priv fn link_padding_draw(s: AppState, mut v: ui.View<Msg>) {
+    v.row("links", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 10.0) }, { mut v =>
+        let rt = rich_parse(s.query)
+        let laid = rich_wrap(rt, 400.0, { bytes, _face => bytes.len().to_f32() * 6.0 })
+        draw_rich(mut v, "line", rt, laid, 400.0, rich_type(ty_read(), tk_ink_body()))
+    })
+}
+
+test "line-start markdown links have equal hover padding and bare URLs keep their bounds" {
+    for label in [true, false] {
+        let app = AppState { query: if label { "[GitHub release](https://a.dev)" } else { "https://a.dev" } }
+        let w = ui.Scene.open<Msg>(64, 500.0, 80.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, link_padding_draw)
+        let line = ui.Id.root().child("links").child("line")
+        let .Some(parent) = w.slab.v.decl.find(line) else { assert false; return }
+        let .Some(hit) = w.slab.v.decl.find(line.index(0u64).child("open")) else { assert false; return }
+        let x = w.slab.shown.presented[parent.to_u64()].x
+        let box = w.slab.shown.presented[hit.to_u64()]
+        assert box.x == x - (if label { 4.0 } else { 0.0 })
+        assert box.right() == x + (if label { 14.0 } else { 13.0 }) * 6.0 + 4.0
+    }
 }

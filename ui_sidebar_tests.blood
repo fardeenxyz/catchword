@@ -164,3 +164,22 @@ test "sidebar falls back to All only when the agent has no sessions" {
     assert s.provider_filter is .None
     assert s.visible.len() == 1u64
 }
+
+test "all providers count user and assistant turns without tools or events" {
+    let transcript = TranscriptResult.empty(.None)
+    transcript.messages.push(TranscriptMessage { id: "q", role: .User, text: "Question" })
+    transcript.messages.push(TranscriptMessage { id: "call", role: .Assistant, kind: .ToolActivity, text: "Read" })
+    transcript.messages.push(TranscriptMessage { id: "result", role: .Tool, text: "Output" })
+    transcript.messages.push(TranscriptMessage { id: "event", role: .Event, text: "Changed model" })
+    transcript.messages.push(TranscriptMessage { id: "system", role: .System, text: "Setup" })
+    transcript.messages.push(TranscriptMessage { id: "a", role: .Assistant, text: "Answer" })
+    transcript.messages.push(TranscriptMessage { id: "q2", role: .User, text: "Follow-up" })
+    assert displayed_message_count([]) == 0u64
+    for provider in provider_all() {
+        let session = AgentSession.new(provider, "id", "Title", "/tmp/chat")
+        session.message_count = .Some(1i64)
+        let items = build_chat_items(transcript.messages.view_of(), provider, 0i64)
+        assert displayed_message_count(items.view_of()) == 3u64
+        assert make_search_document(session, transcript).message_count == 3i64
+    }
+}

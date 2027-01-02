@@ -1,8 +1,7 @@
 # Logo sources
 
-Every file here is the vendor's original, byte for byte, retrieved 2026-12-31, except AGY's simple
-sparkle placeholder pending a vendor mark. The marks belong to their owners and are used only to
-identify each tool.
+The seven SVGs were retrieved on 2026-12-31 and the AGY PNG on 2027-01-02.
+The marks belong to their owners and are used only to identify each tool.
 
 `logos.blood` repeats each SVG because Blood cannot embed files at compile time. Path data is identical.
 The only changes are listed below. Every viewBox was changed so the marks look the same size in a square;
@@ -72,12 +71,14 @@ Pi and OpenCode are also placed so their grid falls on whole pixels at 64 px and
 - Other changes: Fill `currentColor` to #EDEDED (two paths).
 - Note: The brand page (https://spacexsi.com/legal/brand-guidelines) only offers the company's SpaceX marks, not a Grok symbol. It asks that its logos be used without alteration. The Grok favicon has the same mark on a black tile with a blur filter.
 
-## AGY (Antigravity CLI): `agy.svg`
+## AGY (Antigravity CLI): `agy.png`
 
-- A simple four-point sparkle placeholder added with AGY support; replace with the official mark
-  when available.
-- sha256: `9a2499bd92303ae2b174f0cfb14d6ce417eb2bfbc91e978fbdbeb183865b7bc2`.
-- Embedded fill: #EDEDED.
+- Source: [Google Antigravity](https://antigravity.google/assets/image/antigravity-logo.png), linked by the official CLI page.
+- sha256: `193ba1805de11c23cd0c7a1df92aa0a886708e57350f6f7766100afe5befed73`.
+- The website uses the original PNG. For the app, crop the transparent margins to a
+  centered 208 px square and scale to 64 px. Embed the RGBA pixels as gzip + base64
+  to preserve Google's gradient without SVG masks or filters.
+- Regenerate with `ffmpeg -v error -i assets/logos/agy.png -vf crop=208:208:34:34,scale=64:64:flags=lanczos -pix_fmt rgba -f rawvideo - | gzip -n -9 | base64`.
 
 ## Launch target icons (embedded in `logos.blood` only)
 

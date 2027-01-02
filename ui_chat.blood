@@ -12,6 +12,9 @@ priv const BUBBLE_SHARE: f32 = 0.8         // of the column
 priv const BUBBLE_PAD_X_PT: f32 = 16.0
 priv const BUBBLE_PAD_Y_PT: f32 = 12.0
 priv const CODE_PAD_PT: f32 = 12.0
+priv const QUOTE_BAR_PT: f32 = 2.0
+priv const QUOTE_GAP_PT: f32 = 12.0
+priv const QUOTE_INDENT_PT: f32 = QUOTE_BAR_PT + QUOTE_GAP_PT
 priv const BULLET_W_PT: f32 = 12.0         // centers the dot over a "1."
 priv const TOOL_LINE_H_PT: f32 = 24.0
 priv const TOOL_INDENT_PT: f32 = 16.0      // under the first word of the tool line
@@ -23,6 +26,7 @@ struct ChatStyles {
     heading_1: ui.StyleId
     heading_2: ui.StyleId
     bullet: ui.StyleId
+    quote_rule: ui.StyleId
     code: ui.StyleId
     code_text: ui.StyleId
     output_text: ui.StyleId
@@ -52,6 +56,7 @@ priv fn make_chat_styles(mut v: ui.View<Msg>) -> ChatStyles {
         heading_1: v.style(ui.Style { font: ty_heading(), color: .Some(tk_ink()) })
         heading_2: v.style(ui.Style { font: ty_read_semi(), color: .Some(tk_ink()) })
         bullet: v.style(ui.Style { font: ty_read(), color: .Some(tk_ink_2()), text_align: .Some(ui.TextAlign.Center) })
+        quote_rule: v.style(ui.Style { bg: .Some(tk_quote_rule()), radius: 1.0 })
         // Darker than the page, so code never looks like a message.
         code: v.style(ui.Style { bg: .Some(tk_sidebar()), radius: 8.0, pad: code_pad })
         code_text: v.style(ui.Style { font: ty_mono(), color: .Some(tk_ink_body()) })
@@ -225,11 +230,12 @@ priv fn draw_code(mut v: ui.View<Msg>, lang: str, text: str, w: f32, cs: ChatSty
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq)
-priv enum BlockKind { First, Text, Title, Subtitle, Item, Code, Rule }
+priv enum BlockKind { First, Text, Title, Subtitle, Item, Code, Rule, Quote }
 
 priv fn block_kind(b: ChatBlock) -> BlockKind {
     match b {
         ChatBlock.Paragraph { text } => if text == "---" { .Rule } else { .Text }
+        ChatBlock.Quote { .. } => .Quote
         ChatBlock.Heading { level, .. } => if level <= 1u8 { .Title } else { .Subtitle }
         ChatBlock.Bullet { .. } => .Item
         ChatBlock.Code { .. } => .Code
@@ -240,7 +246,9 @@ priv fn block_kind(b: ChatBlock) -> BlockKind {
 priv fn block_gap(prev: BlockKind, cur: BlockKind) -> f32 {
     match (prev, cur) {
         (.First, _) => 0.0
+        (.Title | .Subtitle, .Quote) => 10.0
         (.Title | .Subtitle, _) => 8.0
+        (.Quote, _) | (_, .Quote) => 16.0
         (_, .Title) => 24.0
         (_, .Subtitle) | (_, .Rule) | (.Rule, _) => 20.0
         (.Item | .Text, .Item) => 8.0
@@ -276,6 +284,29 @@ priv fn draw_chat_blocks(blocks: [ChatBlock], w: f32, in_bubble: bool, cs: ChatS
                 } else {
                     draw_prose(mut v, "p", text, w, cs.prose, cs.read, mut runs)
                 }
+            })
+            ChatBlock.Quote { parts } => v.row_ix(bi, at, { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed { pt: QUOTE_BAR_PT }, h: .Fill, style: cs.quote_rule })
+                v.spacer("in", .Fixed { pt: QUOTE_GAP_PT }, .Fixed { pt: 1.0 })
+                v.col("text", ui.Box { w: .Fixed { pt: w - QUOTE_INDENT_PT }, h: .Hug }, { mut v =>
+                    for i in 0u64..parts.len() {
+                        let part = parts[i]
+                        let gap = if part.paragraph_break { 12.0f32 } else { 0.0f32 }
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: gap } }, { mut v =>
+                            let inner = w - QUOTE_INDENT_PT
+                            if part.nested {
+                                v.rect("bar", ui.Box { w: .Fixed { pt: QUOTE_BAR_PT }, h: .Fill, style: cs.quote_rule })
+                                v.spacer("in", .Fixed { pt: QUOTE_GAP_PT }, .Fixed { pt: 1.0 })
+                                inner -= QUOTE_INDENT_PT
+                            }
+                            if has_table(part.text) {
+                                draw_with_tables(mut v, part.text, inner, cs, mut runs)
+                            } else {
+                                draw_prose(mut v, "q", part.text, inner, cs.prose, cs.read, mut runs)
+                            }
+                        })
+                    }
+                })
             })
             ChatBlock.Bullet { text } => v.row_ix(bi, at, { mut v =>
                 v.text_box("dot", "•", .Fixed { pt: BULLET_W_PT }, .Hug, cs.bullet)
@@ -322,6 +353,7 @@ priv fn blocks_width(mut v: ui.View<Msg>, blocks: [ChatBlock], most: f32, cs: Ch
         let w: f32 = match b {
             ChatBlock.Code { text, .. } => widest_line(text).to_f32() * cs.code_advance
             ChatBlock.Paragraph { text } => if has_table(text) { most } else { prose_width(mut v, text, most, cs.read) }
+            ChatBlock.Quote { parts } => quote_width(mut v, parts.view_of(), most, cs)
             ChatBlock.Bullet { text } => RICH_LIST_INDENT_PT + prose_width(mut v, text, most, cs.read)
             ChatBlock.Heading { level, text } if level <= 1u8 => prose_width(mut v, text, most, cs.head_1)
             ChatBlock.Heading { text, .. } => prose_width(mut v, text, most, cs.head_2)
@@ -329,6 +361,18 @@ priv fn blocks_width(mut v: ui.View<Msg>, blocks: [ChatBlock], most: f32, cs: Ch
         widest = std.num.max<f32>(widest, std.f32.ceil(w) + 1.0)
     }
     std.num.min<f32>(widest, most)
+}
+
+priv fn quote_width(mut v: ui.View<Msg>, parts: [QuotePart], most: f32, cs: ChatStyles) -> f32 {
+    let widest = 0.0f32
+    for part in parts {
+        if has_table(part.text) { return most }
+        let inset = if part.nested { QUOTE_INDENT_PT * 2.0 } else { QUOTE_INDENT_PT }
+        let inner = std.num.max<f32>(most - inset, 1.0)
+        widest = std.num.max<f32>(widest, inset + prose_width(mut v, part.text, inner, cs.read))
+        if widest >= most { return most }
+    }
+    widest
 }
 
 priv fn prose_width(mut v: ui.View<Msg>, text: str, most: f32, ty: RichType) -> f32 {

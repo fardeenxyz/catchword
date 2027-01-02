@@ -152,7 +152,7 @@ fn draw_detail_header(state: AppState, mut v: ui.View<Msg>, sess_ix: u64) {
         draw_provider_logo(state.logos, s.provider, mut v, "hdr-logo", 20.0)
 
         v.col("hdr-meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-            v.text_box("hdr-title", collapse_ws(s.title), .Fill, .Fixed { pt: 16.0 }, title_st)
+            v.text_box("hdr-title", collapse_ws(session_title_text(s.title)), .Fill, .Fixed { pt: 16.0 }, title_st)
             if !folder.is_empty() || !model.is_empty() {
                 v.row("hdr-sub", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, gap: 12.0 }, |mut v| {
                     if !folder.is_empty() {
@@ -408,6 +408,18 @@ priv fn draw_info_row(
     })
 }
 
+// Scanner metadata may describe just the first few records, or include tool calls.
+fn displayed_message_count(items: [ChatItem]) -> u64 {
+    let count = 0u64
+    for item in items {
+        match item {
+            ChatItem.Turn { .. } => { count += 1u64 }
+            _ => {}
+        }
+    }
+    count
+}
+
 priv fn draw_info_rows(state: AppState, mut v: ui.View<Msg>, s: AgentSession) {
     let st = InfoStyles {
         row: v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
@@ -419,8 +431,10 @@ priv fn draw_info_rows(state: AppState, mut v: ui.View<Msg>, s: AgentSession) {
     if s.model is .Some(m) && !m.is_empty() {
         draw_info_row(mut v, "model", st, "Model", m, false, |mut _v| {})
     }
-    if s.message_count is .Some(n) && n > 0i64 {
-        draw_info_row(mut v, "messages", st, "Messages", "${n}", false, |mut _v| {})
+    let n = displayed_message_count(state.transcript.items.view_of())
+    if !state.transcript_loading && n > 0u64 {
+        let value = if state.transcript.truncated_large_file { "${n} shown" } else { "${n}" }
+        draw_info_row(mut v, "messages", st, "Messages", value, false, |mut _v| {})
     }
     if s.last_updated is .Some(ts) {
         draw_info_row(mut v, "updated", st, "Updated", format_updated(ts, state.tz_offset_s), false, |mut _v| {})
