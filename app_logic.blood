@@ -13,6 +13,7 @@ pub fn provider_index(p: AgentProvider) -> u64 {
         AgentProvider.Pi => 4u64
         AgentProvider.CommandCode => 5u64
         AgentProvider.Grok => 6u64
+        AgentProvider.Agy => 7u64
     }
 }
 
@@ -25,6 +26,7 @@ pub fn provider_from_index(i: u64) -> Option<AgentProvider> {
         4u64 => .Some(AgentProvider.Pi)
         5u64 => .Some(AgentProvider.CommandCode)
         6u64 => .Some(AgentProvider.Grok)
+        7u64 => .Some(AgentProvider.Agy)
         _ => .None
     }
 }
@@ -41,11 +43,11 @@ pub fn provider_filter_from_slot(slot: u64) -> Option<AgentProvider> {
     provider_from_index(slot - 1u64)
 }
 
-pub fn provider_counts(sessions: [AgentSession]) -> [u64; 7] {
-    let counts: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+pub fn provider_counts(sessions: [AgentSession]) -> [u64; 8] {
+    let counts: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     for i in 0..sessions.len() {
         let ix = provider_index(sessions[i].provider)
-        if ix < 7u64 {
+        if ix < 8u64 {
             counts[ix] = counts[ix] + 1u64
         }
     }

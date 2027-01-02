@@ -37,6 +37,7 @@ struct ResolvedExecutables {
     pi: str
     command_code: str
     grok: str
+    agy: str
 }
 
 struct ProviderScanOutcome {
@@ -61,6 +62,7 @@ pub fn scan_sessions_incremental(
     let cached_pi = Vec.new<AgentSession>()
     let cached_cmd = Vec.new<AgentSession>()
     let cached_grok = Vec.new<AgentSession>()
+    let cached_agy = Vec.new<AgentSession>()
 
     loop {
         let item: Option<AgentSession> = try {
@@ -77,13 +79,14 @@ pub fn scan_sessions_incremental(
             AgentProvider.Pi => cached_pi.push(move s),
             AgentProvider.CommandCode => cached_cmd.push(move s),
             AgentProvider.Grok => cached_grok.push(move s),
+            AgentProvider.Agy => cached_agy.push(move s),
         }
     }
 
     let codex_wm = cached_watermarks.lookup("codex_db")
     let opencode_wm = cached_watermarks.lookup("opencode_db")
 
-    let (r_claude, r_codex, r_opencode, r_factory, r_pi, r_cmd, r_grok) = scope(max_concurrency = 2) {
+    let (r_claude, r_codex, r_opencode, r_factory, r_pi, r_cmd, r_grok, r_agy) = scope(max_concurrency = 2) {
         let t_claude = fork { scan_claude_incremental(home, execs.claude, cached_claude) }
         let t_codex = fork { scan_codex_incremental(home, execs.codex, cached_codex, codex_wm) }
         let t_opencode = fork { scan_opencode_incremental(home, execs.opencode, cached_opencode, opencode_wm) }
@@ -91,6 +94,7 @@ pub fn scan_sessions_incremental(
         let t_pi = fork { scan_pi_incremental(home, execs.pi, cached_pi) }
         let t_cmd = fork { scan_command_code_incremental(home, execs.command_code, cached_cmd) }
         let t_grok = fork { scan_grok_incremental(home, execs.grok, cached_grok) }
+        let t_agy = fork { scan_agy_incremental(home, execs.agy, cached_agy) }
         (
             std.tasks.Task.join_ok(move t_claude),
             std.tasks.Task.join_ok(move t_codex),
@@ -99,6 +103,7 @@ pub fn scan_sessions_incremental(
             std.tasks.Task.join_ok(move t_pi),
             std.tasks.Task.join_ok(move t_cmd),
             std.tasks.Task.join_ok(move t_grok),
+            std.tasks.Task.join_ok(move t_agy),
         )
     }
 
@@ -117,6 +122,7 @@ pub fn scan_sessions_incremental(
         || r_pi.changed
         || r_cmd.changed
         || r_grok.changed
+        || r_agy.changed
 
     let codex_sessions = if r_codex.reused_all { move cached_codex } else { move r_codex.sessions }
 
@@ -127,6 +133,7 @@ pub fn scan_sessions_incremental(
         + r_pi.sessions.len()
         + r_cmd.sessions.len()
         + r_grok.sessions.len()
+        + r_agy.sessions.len()
 
     let combined = Vec.with_capacity<AgentSession>(total)
     drain_into_vec(mut combined, move r_claude.sessions)
@@ -136,6 +143,7 @@ pub fn scan_sessions_incremental(
     drain_into_vec(mut combined, move r_pi.sessions)
     drain_into_vec(mut combined, move r_cmd.sessions)
     drain_into_vec(mut combined, move r_grok.sessions)
+    drain_into_vec(mut combined, move r_agy.sessions)
 
     let deduplicated = scan_deduplicate(move combined)
     let sorted = scan_sort_sessions(move deduplicated)
@@ -166,6 +174,7 @@ pub fn scan_provider(provider: AgentProvider) -> Vec<AgentSession> needs { std.s
         AgentProvider.Pi => scan_pi_incremental(home, execs.pi, empty).sessions,
         AgentProvider.CommandCode => scan_command_code_incremental(home, execs.command_code, empty).sessions,
         AgentProvider.Grok => scan_grok_incremental(home, execs.grok, empty).sessions,
+        AgentProvider.Agy => scan_agy_incremental(home, execs.agy, empty).sessions,
     }
 }
 
@@ -189,6 +198,7 @@ fn resolve_all_executables() -> ResolvedExecutables needs { std.sys.Env, std.sys
         pi: resolve_executable_in("pi", dir_slice),
         command_code: cmd_exec,
         grok: resolve_executable_in("grok", dir_slice),
+        agy: resolve_executable_in("agy", dir_slice),
     }
 }
 

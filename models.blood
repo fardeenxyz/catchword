@@ -12,9 +12,10 @@ pub enum AgentProvider {
     Pi
     CommandCode
     Grok
+    Agy
 }
 
-pub fn provider_all() -> [AgentProvider; 7] {
+pub fn provider_all() -> [AgentProvider; 8] {
     [
         AgentProvider.Claude,
         AgentProvider.Codex,
@@ -23,6 +24,7 @@ pub fn provider_all() -> [AgentProvider; 7] {
         AgentProvider.Pi,
         AgentProvider.CommandCode,
         AgentProvider.Grok,
+        AgentProvider.Agy,
     ]
 }
 
@@ -35,6 +37,7 @@ pub fn AgentProvider.slot(p: AgentProvider) -> u64 {
         AgentProvider.Pi => 4u64
         AgentProvider.CommandCode => 5u64
         AgentProvider.Grok => 6u64
+        AgentProvider.Agy => 7u64
     }
 }
 
@@ -47,6 +50,7 @@ pub fn AgentProvider.raw_value(p: AgentProvider) -> str {
         AgentProvider.Pi => "pi"
         AgentProvider.CommandCode => "commandCode"
         AgentProvider.Grok => "grok"
+        AgentProvider.Agy => "agy"
     }
 }
 
@@ -59,6 +63,7 @@ pub fn AgentProvider.display_name(p: AgentProvider) -> str {
         AgentProvider.Pi => "Pi"
         AgentProvider.CommandCode => "Command Code"
         AgentProvider.Grok => "Grok"
+        AgentProvider.Agy => "AGY"
     }
 }
 
@@ -71,6 +76,7 @@ pub fn AgentProvider.short_name(p: AgentProvider) -> str {
         AgentProvider.Pi => "Pi"
         AgentProvider.CommandCode => "Cmd"
         AgentProvider.Grok => "Grok"
+        AgentProvider.Agy => "AGY"
     }
 }
 
@@ -83,6 +89,7 @@ pub fn AgentProvider.storage_hint(p: AgentProvider) -> str {
         AgentProvider.Pi => "~/.pi/agent/sessions"
         AgentProvider.CommandCode => "~/.commandcode/projects"
         AgentProvider.Grok => "~/.grok and ~/.cursor"
+        AgentProvider.Agy => "~/.gemini/antigravity-cli/conversations"
     }
 }
 
@@ -95,6 +102,7 @@ pub fn AgentProvider.from_raw(s: str) -> Option<AgentProvider> {
         "pi" => .Some(AgentProvider.Pi)
         "commandCode" => .Some(AgentProvider.CommandCode)
         "grok" => .Some(AgentProvider.Grok)
+        "agy" => .Some(AgentProvider.Agy)
         _ => .None
     }
 }

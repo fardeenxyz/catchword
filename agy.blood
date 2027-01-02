@@ -1,0 +1,320 @@
+namespace catchword
+
+// AGY (Antigravity CLI) keeps each conversation in its own SQLite database under
+// ~/.gemini/antigravity-cli/conversations/<id>.db, with a small summary table in
+// ~/.gemini/antigravity-cli/conversation_summaries.db for titles and workspaces.
+// Messages are protobuf blobs in the steps table: step type 14 is a user turn
+// (payload field 19, then field 2 for the text) and type 15 is an assistant turn
+// (payload field 20, then field 1 for the text).
+
+const AGY_MAX_SESSIONS: u64 = 10_000u64
+
+struct AgyMessages {
+    messages: Vec<TranscriptMessage>
+    cut: bool = false
+    opened: bool = false
+    has_steps: bool = false
+    source_bytes: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Scanner
+// ---------------------------------------------------------------------------
+
+fn scan_agy_workspace(raw: str) -> Option<str> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() { return .None }
+    let .Some(root) = json_parse_text(trimmed) else { return .None }
+    if json_array_len(root) == 0u64 { return .None }
+    let .Some(first) = json_array_at(root, 0u64) else { return .None }
+    let .Some(uri) = value_as_str(first) else { return .None }
+    file_url_to_path(uri)
+}
+
+fn scan_agy_timestamp(raw: str) -> Option<std.time.Timestamp> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() || trimmed.starts_with("0001-") { return .None }
+    let normalized = trimmed.replace(" ", "T")
+    parse_timestamp(normalized)
+}
+
+fn scan_agy_incremental(
+    home: str,
+    executable: str,
+    cached: Vec<AgentSession>,
+) -> ProviderScanOutcome needs { std.sys.Fs, Sqlite } {
+    let sessions = Vec.with_capacity<AgentSession>(cached.len())
+    let cached_by_path = build_cache_index(cached.view_of())
+    let any_changed = false
+    let reused_count: u64 = 0u64
+
+    let summaries = path_join(home, ".gemini/antigravity-cli/conversation_summaries.db")
+    let conversations = path_join(home, ".gemini/antigravity-cli/conversations")
+    let rows = scan_query_sqlite(summaries, """
+select coalesce(conversation_id, ''), coalesce(title, ''), coalesce(preview, ''),
+       cast(coalesce(step_count, 0) as integer), coalesce(last_modified_time, ''),
+       coalesce(workspace_uris, '')
+from conversation_summaries
+order by last_modified_time desc
+limit ${AGY_MAX_SESSIONS}
+""", 6u64)
+
+    for ri in 0..rows.len() {
+        if rows[ri].len() < 6u64 { continue }
+        let session_id = rows[ri][0].clone()
+        if session_id.is_empty() || session_id.contains("/") { continue }
+        let db_path = path_join(conversations, "${session_id}.db")
+        let stamp = match scan_sqlite_stamp(db_path) {
+            .Some(st) => st,
+            .None => continue,
+        }
+
+        // Search and transcript caches share a stamp. Summary changes can occur
+        // independently of the conversation DB and its write-ahead log.
+        let file_time = stamp.mtime_ns
+        let fingerprint = std.hash.Xxh64.new(file_time.to_u64())
+        for col in 1u64..6u64 {
+            fingerprint.update(rows[ri][col])
+            fingerprint.update([0u8])
+        }
+        fingerprint.update(executable)
+        stamp.mtime_ns = (fingerprint.finish() & 0x7fffffffffffffffu64).to_i64()
+        if cached_by_path.lookup(db_path) is .Some(ci) {
+            let cs = cached[ci]
+            if cs.source_mtime_ns == stamp.mtime_ns && cs.source_size == stamp.size {
+                sessions.push(cs.clone())
+                reused_count += 1u64
+                continue
+            }
+        }
+
+        let title_opt = scan_clean_string(.Some(rows[ri][1].clone()))
+        if title_opt.is_none() {
+            title_opt = scan_clean_string(.Some(rows[ri][2].clone()))
+        }
+        let title = title_opt ?? "AGY session ${value_prefix8(session_id)}"
+        let cwd = scan_agy_workspace(rows[ri][5])
+        let updated: Option<std.time.Timestamp> = scan_agy_timestamp(rows[ri][4])
+        if updated.is_none() {
+            updated = scan_timestamp_or_none(file_time)
+        }
+        let command = make_command(executable, ["--conversation", session_id.clone()], cwd)
+        let id = make_session_id(AgentProvider.Agy, session_id, db_path)
+        sessions.push(AgentSession {
+            id,
+            provider: AgentProvider.Agy,
+            session_id,
+            title,
+            working_directory: cwd,
+            source_path: db_path,
+            last_updated: updated,
+            message_count: .None,
+            model: .None,
+            detail: .Some("AGY conversation database"),
+            resume_command: .Some(command),
+            source_mtime_ns: stamp.mtime_ns,
+            source_size: stamp.size,
+        })
+        any_changed = true
+    }
+
+    if reused_count != cached.len() || sessions.len() != cached.len() {
+        any_changed = true
+    }
+    ProviderScanOutcome {
+        sessions,
+        changed: any_changed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf wire helpers
+// ---------------------------------------------------------------------------
+
+fn agy_varint(data: [u8], mut at: u64) -> Option<u64> {
+    let value: u64 = 0u64
+    for i in 0u64..10u64 {
+        if at >= data.len() { return .None }
+        let b = data[at]
+        at += 1u64
+        if i == 9u64 && b > 1u8 { return .None }
+        value |= (b & 127u8).to_u64() << (i * 7u64)
+        if b < 128u8 { return .Some(value) }
+    }
+    .None
+}
+
+// Bounds of the first length-delimited field with the requested number.
+fn agy_field_bounds(data: [u8], wanted: u64) -> Option<(u64, u64)> {
+    let at: u64 = 0u64
+    while at < data.len() {
+        let .Some(tag) = agy_varint(data, mut at) else { break }
+        let field = tag >> 3u64
+        let wire = tag & 7u64
+        if wire == 0u64 {
+            if agy_varint(data, mut at) is .None { break }
+        } else if wire == 1u64 {
+            if data.len() - at < 8u64 { break }
+            at += 8u64
+        } else if wire == 2u64 {
+            let .Some(size) = agy_varint(data, mut at) else { break }
+            if size > data.len() - at { break }
+            let start = at
+            at += size
+            if field == wanted { return .Some((start, at)) }
+        } else if wire == 5u64 {
+            if data.len() - at < 4u64 { break }
+            at += 4u64
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+fn agy_field_varint(data: [u8], wanted: u64) -> Option<u64> {
+    let at: u64 = 0u64
+    while at < data.len() {
+        let .Some(tag) = agy_varint(data, mut at) else { break }
+        let field = tag >> 3u64
+        let wire = tag & 7u64
+        if wire == 0u64 {
+            let .Some(value) = agy_varint(data, mut at) else { break }
+            if field == wanted { return .Some(value) }
+        } else if wire == 1u64 {
+            if data.len() - at < 8u64 { break }
+            at += 8u64
+        } else if wire == 2u64 {
+            let .Some(size) = agy_varint(data, mut at) else { break }
+            if size > data.len() - at { break }
+            at += size
+        } else if wire == 5u64 {
+            if data.len() - at < 4u64 { break }
+            at += 4u64
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+// Metadata starts with a protobuf Timestamp: field 1 seconds, field 2 nanos.
+fn agy_timestamp_from_metadata(metadata: [u8]) -> Option<std.time.Timestamp> {
+    let .Some((start, end)) = agy_field_bounds(metadata, 1u64) else { return .None }
+    let inner = metadata[start..end]
+    let .Some(secs) = agy_field_varint(inner, 1u64) else { return .None }
+    let nanos = agy_field_varint(inner, 2u64) ?? 0u64
+    if nanos >= 1_000_000_000u64 || secs == 0u64 || secs > 9_000_000_000u64 { return .None }
+    let ns = secs.to_i64() * 1_000_000_000i64 + nanos.to_i64()
+    .Some(std.time.Timestamp { ns })
+}
+
+fn agy_message_text(payload: [u8], outer_field: u64, inner_field: u64) -> Option<str> {
+    let .Some((start, end)) = agy_field_bounds(payload, outer_field) else { return .None }
+    let body = payload[start..end]
+    let .Some((text_start, text_end)) = agy_field_bounds(body, inner_field) else { return .None }
+    let text = try {
+        std.text.from_utf8_slice(body[text_start..text_end])?
+    } catch {
+        std.Malformed {} => return .None
+    }
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Transcript reader
+// ---------------------------------------------------------------------------
+
+fn agy_read_messages(db_path: str, max_messages: u64) -> AgyMessages needs { std.sys.Fs, Sqlite } {
+    let out = AgyMessages { messages: Vec.new<TranscriptMessage>() }
+    if scan_stat(db_path) is .Some(st) {
+        out.source_bytes = st.size
+    }
+    let db = try { Database.open(db_path)? } catch { SqlError { .. } => return out }
+    defer Database.close(move db)
+    out.opened = true
+
+    // Non-text planner steps also use type 15. Count only decoded turns
+    // toward the message limit, and stream newest first to bound memory.
+    let bytes = 0u64
+    let _ = try {
+        db.each_row("SELECT idx, step_type, step_payload, metadata FROM steps WHERE step_type IN (14, 15) ORDER BY idx DESC", []) { move row =>
+            out.has_steps = true
+            let user = row.int(0u64, 1u64) == .Some(14i64)
+            let .Some(payload) = row.bytes(0u64, 2u64) else { return true }
+            bytes += payload.len()
+            if bytes > TR_STORED_MAX_BYTES {
+                out.cut = true
+                return false
+            }
+            let parsed = if user { agy_message_text(payload, 19u64, 2u64) } else { agy_message_text(payload, 20u64, 1u64) }
+            let .Some(text) = parsed else { return true }
+            if out.messages.len() >= max_messages {
+                out.cut = true
+                return false
+            }
+            let timestamp: Option<std.time.Timestamp> = match row.bytes(0u64, 3u64) {
+                .Some(meta) => agy_timestamp_from_metadata(meta),
+                .None => .None,
+            }
+            let idx = row.int(0u64, 0u64) ?? 0i64
+            out.messages.push(TranscriptMessage {
+                id: "agy-step-${idx}",
+                role: if user { TranscriptRole.User } else { TranscriptRole.Assistant },
+                text, timestamp, subtitle: .None, kind: TranscriptKind.Chat, title: .None,
+            })
+            true
+        }?
+    } catch {
+        SqlError { .. } => out.has_steps = true
+    }
+    out.messages.reverse()
+    out
+}
+
+test "AGY workspaces and timestamps are read from the summary row" {
+    assert scan_agy_workspace("[\"file:///Users/dev/My%20Project\"]") == .Some("/Users/dev/My Project")
+    assert scan_agy_workspace("[]") is .None
+    assert scan_agy_workspace("not json") is .None
+    let ts = scan_agy_timestamp("2026-12-30 19:55:35.493682+00:00")
+    assert ts is .Some(_)
+    assert scan_agy_timestamp("0001-01-01 00:00:00+00:00") is .None
+}
+
+test "AGY conversation databases show their user and assistant messages" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/a.db"
+        {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            db.exec("CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_payload BLOB, metadata BLOB)")?
+            db.exec("INSERT INTO steps VALUES (0, 14, x'080e9a0107120548656c6c6f', x'0a05086410f403')")?
+            db.exec("INSERT INTO steps VALUES (1, 15, x'080fa2010a0a084869207468657265', x'0a05086410f403')")?
+            db.exec("INSERT INTO steps VALUES (3, 15, x'080f', NULL)")?
+            db.exec("INSERT INTO steps VALUES (2, 132, x'00', NULL)")?
+        }
+        let got = agy_read_messages(path, 500u64)
+        assert got.opened
+        assert got.has_steps
+        assert !got.cut
+        assert got.messages.len() == 2u64
+        assert got.messages[0u64].role == TranscriptRole.User
+        assert got.messages[0u64].text == "Hello"
+        assert got.messages[1u64].role == TranscriptRole.Assistant
+        assert got.messages[1u64].text == "Hi there"
+        match got.messages[0u64].timestamp {
+            .Some(t) => assert t.ns == 100_000_000_500i64,
+            .None => assert false,
+        }
+
+        let cut = agy_read_messages(path, 1u64)
+        assert cut.cut
+        assert cut.messages.len() == 1u64
+        assert cut.messages[0u64].text == "Hi there"
+        assert !agy_read_messages("${tmp.path()}/missing.db", 500u64).opened
+    }
+}

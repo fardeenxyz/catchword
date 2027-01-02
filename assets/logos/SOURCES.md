@@ -1,10 +1,11 @@
 # Logo sources
 
-Every file here is the vendor's original, byte for byte, retrieved 2026-12-31. All seven are first-party;
-no icon set was used. The marks belong to their owners and are used only to identify each tool.
+Every file here is the vendor's original, byte for byte, retrieved 2026-12-31, except AGY's simple
+sparkle placeholder pending a vendor mark. The marks belong to their owners and are used only to
+identify each tool.
 
 `logos.blood` repeats each SVG because Blood cannot embed files at compile time. Path data is identical.
-The only changes are listed below. Every viewBox was changed so the seven look the same size in a square;
+The only changes are listed below. Every viewBox was changed so the marks look the same size in a square;
 Pi and OpenCode are also placed so their grid falls on whole pixels at 64 px and 32 px.
 
 ## Claude Code (Anthropic): `claude.svg`
@@ -70,6 +71,13 @@ Pi and OpenCode are also placed so their grid falls on whole pixels at 64 px and
 - viewBox: `0 0 34 32` to `0.16 -1.01 34.01 34.01`
 - Other changes: Fill `currentColor` to #EDEDED (two paths).
 - Note: The brand page (https://spacexsi.com/legal/brand-guidelines) only offers the company's SpaceX marks, not a Grok symbol. It asks that its logos be used without alteration. The Grok favicon has the same mark on a black tile with a blur filter.
+
+## AGY (Antigravity CLI): `agy.svg`
+
+- A simple four-point sparkle placeholder added with AGY support; replace with the official mark
+  when available.
+- sha256: `9a2499bd92303ae2b174f0cfb14d6ce417eb2bfbc91e978fbdbeb183865b7bc2`.
+- Embedded fill: #EDEDED.
 
 ## Launch target icons (embedded in `logos.blood` only)
 

@@ -60,7 +60,7 @@ pub struct AppState {
     // Catalog
     pub sessions: Vec<AgentSession> = Vec.new<AgentSession>()
     pub visible: Vec<u64> = Vec.new<u64>()
-    pub counts: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    pub counts: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     pub provider_filter: Option<AgentProvider> = .None
     // Query & full-text search
     pub query: str = ""

@@ -48,6 +48,7 @@ pub fn load_transcript(session: AgentSession) -> TranscriptResult needs { std.sy
         AgentProvider.Grok => tr_load_grok(session),
         AgentProvider.OpenCode => tr_load_opencode(session),
         AgentProvider.Codex => tr_load_codex(session),
+        AgentProvider.Agy => tr_load_agy(session),
     }
     if loaded.messages.len() == 0u64 {
         let note = if loaded.truncated_large_file {
@@ -1438,6 +1439,26 @@ priv fn tr_oldest_order(mtimes: [i64], limit: u64) -> Vec<u64> {
         order.push(pairs[i].0)
     }
     order
+}
+
+// ---------------------------------------------------------------------------
+// AGY conversation databases
+// ---------------------------------------------------------------------------
+
+priv fn tr_load_agy(s: AgentSession) -> LoadedTranscript needs { std.sys.Fs, Sqlite } {
+    let read = agy_read_messages(s.source_path, TR_MAX_MESSAGES)
+    let opened = read.opened
+    let has_steps = read.has_steps
+    let cut = read.cut
+    let source_bytes = read.source_bytes
+    let out = LoadedTranscript {
+        messages: read.messages,
+        truncated_large_file: cut,
+        source_bytes,
+    }
+    if !opened { out.missing = true }
+    else if out.messages.len() == 0u64 && has_steps { out.unread = true }
+    out
 }
 
 // ---------------------------------------------------------------------------

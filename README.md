@@ -1,6 +1,6 @@
 # Catchword
 
-Find, read and resume your coding agent sessions from one Mac window: Claude Code, Codex, OpenCode, Factory Droid, Pi, Command Code and Grok (with Cursor's agent, now the same program). Sessions in which nothing was ever said are left out. Everything stays on your Mac.
+Find, read and resume your coding agent sessions from one Mac window: Claude Code, Codex, OpenCode, Factory Droid, Pi, Command Code, Grok (with Cursor's agent, now the same program) and Google Antigravity CLI (AGY). Sessions in which nothing was ever said are left out. Everything stays on your Mac.
 
 In old books, the catchword is the word printed at the foot of a page so the reader can pick up where the next one begins.
 
@@ -11,6 +11,10 @@ In old books, the catchword is the word printed at the foot of a page so the rea
 Signed and notarized Apple Silicon DMGs (macOS 15.0+) are published on [Releases](https://github.com/fardeenxyz/catchword/releases/latest) (landing page: [fardeenxyz.github.io/catchword](https://fardeenxyz.github.io/catchword/)).
 
 Catchword reads local agent session files directly and stores a searchable copy in `~/Library/Application Support/Catchword/search.sqlite`. Your sessions never leave your Mac. Catchword connects to the internet only when you click **Check for updates**, which asks GitHub for the latest version number.
+
+### Google Antigravity CLI (AGY)
+
+Catchword reads local conversations from `~/.gemini/antigravity-cli/`. The AGY filter appears when you have saved chats. Search the text of user and assistant messages, then choose Resume to run `agy --conversation <id>` in the saved workspace. Tool activity is omitted. The reader uses the newest 500 text messages within a 4 MiB payload budget.
 
 ## Build
 
@@ -61,7 +65,8 @@ Requires macOS 15.0 or later on Apple Silicon. Building from source requires [Bl
 | `models.blood` | Provider enums, `AgentSession`, `ChatBlock`, `ToolEntry`, `ChatItem`, `TranscriptResult` |
 | `idle_frames.blood` | Metal drawable cap, idle framebuffer release, occlusion check, `Cocoa` FFI |
 | `logos.blood` | Provider and launch-target SVGs rendered once and uploaded as GPU textures |
-| `providers.blood` | Parallel incremental 7-provider scanner (`max_concurrency = 2`) with bounded head reads |
+| `providers.blood` | Parallel incremental 8-provider scanner (`max_concurrency = 2`) with bounded head reads |
+| `agy.blood` | AGY conversation scanner, protobuf message reader, and SQLite transcript loader |
 | `transcripts.blood` | Bounded tail-read parsers, XML stripping, tool-call grouping, markdown/code block structuring |
 | `search.blood` | SQLite WAL catalog/watermarks/stamps/FTS5 store, streaming queries, UTF-8 snippet windowing |
 | `sqlite.blood` | Small layer over the SQLite in macOS; reads other tools' databases without leaving files beside them |

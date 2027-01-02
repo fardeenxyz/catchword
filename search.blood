@@ -1044,3 +1044,41 @@ test "a session indexed twice in one batch is found once, by its later text" {
         db.exec("INSERT INTO session_search_fts(session_search_fts) VALUES('integrity-check')")?
     }
 }
+
+test "AGY refresh indexes WAL messages and summary-only edits" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let root = "${home}/.gemini/antigravity-cli"
+        std.sys.Fs.make_dir_all("${root}/conversations")?
+        let summary = Database.open_rw("${root}/conversation_summaries.db")?
+        defer Database.close(move summary)
+        summary.exec("""
+CREATE TABLE conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris);
+INSERT INTO conversation_summaries VALUES ('abc','Original','',1,'2026-12-30 19:55:35+00:00','["file:///tmp/My%20Project"]');
+""")?
+        let db = Database.open_rw("${root}/conversations/abc.db")?
+        defer Database.close(move db)
+        db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps (idx,step_type,step_payload,metadata); INSERT INTO steps VALUES (0,14,x'080e9a0107120548656c6c6f',NULL)")?
+        let first = scan_agy_incremental(home, "agy", Vec.new<AgentSession>())
+        assert first.sessions.len() == 1u64
+        assert first.sessions[0].resume_command == .Some(make_command("agy", ["--conversation", "abc"], .Some("/tmp/My Project")))
+        let same = scan_agy_incremental(home, "agy", first.sessions)
+        assert !same.changed
+        db.exec("INSERT INTO steps VALUES (1,15,x'080fa2010a0a084869207468657265',NULL)")?
+        let live = scan_agy_incremental(home, "agy", same.sessions)
+        assert live.changed
+        summary.exec("UPDATE conversation_summaries SET title='Renamed'")?
+        let renamed = scan_agy_incremental(home, "agy", live.sessions)
+        assert renamed.changed
+        let session = renamed.sessions[0]
+        assert session.title == "Renamed"
+        let doc = make_search_document(session, load_transcript(session))
+        assert doc.message_count == 2i64
+        let .Some(index) = open_search_writer_at("${home}/index.db") else { assert false; return }
+        defer Database.close(move index)
+        upsert_search_documents_with_db(mut index, [move doc])
+        assert search_transcripts_with_db(mut index, "there", 10u64).len() == 1u64
+    }
+}

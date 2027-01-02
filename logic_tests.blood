@@ -2,7 +2,7 @@ namespace catchword
 
 test "provider metadata round trips" {
     let all = provider_all()
-    assert all.len() == 7u64
+    assert all.len() == 8u64
     for i in 0..all.len() {
         let p = all[i]
         let raw = p.raw_value()
@@ -22,10 +22,12 @@ test "provider filter slots and counts" {
     assert provider_filter_slot(.None) == 0u64
     assert provider_filter_slot(.Some(AgentProvider.Claude)) == 1u64
     assert provider_filter_slot(.Some(AgentProvider.Grok)) == 7u64
+    assert provider_filter_slot(.Some(AgentProvider.Agy)) == 8u64
     assert (provider_filter_from_slot(0u64) is .None)
     assert provider_filter_from_slot(1u64) == .Some(AgentProvider.Claude)
     assert provider_filter_from_slot(7u64) == .Some(AgentProvider.Grok)
-    assert (provider_filter_from_slot(8u64) is .None)
+    assert provider_filter_from_slot(8u64) == .Some(AgentProvider.Agy)
+    assert (provider_filter_from_slot(9u64) is .None)
 
     let s1 = AgentSession.new(AgentProvider.Claude, "a1", "Fix Ghostty launcher", "/tmp/a.jsonl")
     let s2 = AgentSession.new(AgentProvider.Codex, "b2", "Database tuning", "/tmp/b.jsonl")

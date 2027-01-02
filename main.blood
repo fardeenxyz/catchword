@@ -4,7 +4,7 @@ namespace catchword
 //   - Instant window open with a plain title bar over full-size content
 //   - Non-blocking Unix socket pair (`Shell.fd`) wakes UI only when workers emit events
 //   - 4 parallel background worker lanes (scanner, transcript, search, action)
-//   - One-time GPU upload of all 7 SVG provider brand logos via `Runner.take_slot`
+//   - One-time GPU upload of all 8 SVG provider brand logos via `Runner.take_slot`
 //   - Measured height feedback into both lists via `settle_lists`
 
 fn shell(s: AppState, mut sh: ui.app.Shell<u64, Msg>) {
